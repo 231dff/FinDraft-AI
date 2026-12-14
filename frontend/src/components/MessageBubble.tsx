@@ -73,6 +73,7 @@ export default function MessageBubble({
   externalReview,
   onInspectEvidence,
   onReviewUpdated,
+  onReviseRequest,
 }: {
   msg: ChatMessage;
   isStreaming: boolean;
@@ -80,6 +81,7 @@ export default function MessageBubble({
   externalReview?: ReviewDecision | null;
   onInspectEvidence?: (msg: ChatMessage, evidenceId?: string) => void;
   onReviewUpdated?: (msgId: string, decision: ReviewDecision) => void;
+  onReviseRequest?: (msg: ChatMessage, comment?: string) => void;
 }) {
   const isUser = msg.role === "user";
   const [isExpanded, setIsExpanded] = useState<boolean>(msg.isThinking || false);
@@ -101,6 +103,7 @@ export default function MessageBubble({
     externalReview ?? msg.reviewDecision ?? null
   );
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   useEffect(() => {
     if (msg.feedback) {
@@ -167,6 +170,7 @@ export default function MessageBubble({
     const runId = msg.runId || msg.meta?.run_id || msg.metaUpdate?.run_id;
     if (!runId || reviewSubmitting) return;
     setReviewSubmitting(true);
+    setReviewFeedback(null);
     try {
       const res = await submitReview({
         run_id: runId,
@@ -176,9 +180,20 @@ export default function MessageBubble({
       if (res?.ok && res.review_decision) {
         setReviewDecision(res.review_decision);
         onReviewUpdated?.(msg.id, res.review_decision);
+        setReviewFeedback({
+          type: "success",
+          text: decision === "approved" ? "已批准 · 已写入 SHA-256 审计链" : "已标为需修改 · 已写入审计链",
+        });
+        window.dispatchEvent(new Event("audit-chain-updated"));
+      } else {
+        setReviewFeedback({ type: "error", text: "签批未生效，请重试" });
       }
     } catch (e) {
       console.error("[review] 提交失败", e);
+      setReviewFeedback({
+        type: "error",
+        text: "签批失败：轨迹已过期或后端重启，请重新提问后再试",
+      });
     } finally {
       setReviewSubmitting(false);
     }
@@ -363,6 +378,17 @@ export default function MessageBubble({
                 </button>
               ))}
             </div>
+            {reviewFeedback && (
+              <div
+                className={`w-full mt-1 text-[11.5px] px-2.5 py-1 rounded-lg border ${
+                  reviewFeedback.type === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                    : "bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-300"
+                }`}
+              >
+                {reviewFeedback.text}
+              </div>
+            )}
           </div>
         )}
 
@@ -461,7 +487,7 @@ export default function MessageBubble({
                         : "text-slate-600 dark:text-slate-300 hover:text-emerald-600 dark:hover:text-emerald-400"
                     }`}
                   >
-                    批准
+                    {reviewDecision?.decision === "approved" ? "✓ 已批准" : "批准"}
                   </button>
                   <button
                     type="button"
@@ -473,8 +499,18 @@ export default function MessageBubble({
                         : "text-slate-600 dark:text-slate-300 hover:text-amber-600 dark:hover:text-amber-400"
                     }`}
                   >
-                    需修改
+                    {reviewDecision?.decision === "needs_revision" ? "✎ 需修改" : "需修改"}
                   </button>
+                  {reviewDecision?.decision === "needs_revision" && onReviseRequest && (
+                    <button
+                      type="button"
+                      onClick={() => onReviseRequest(msg, reviewDecision.comment)}
+                      className="ml-0.5 px-2 py-0.5 rounded-md text-[11.5px] font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/10 transition"
+                      title="基于人工复核意见重新生成研究草稿"
+                    >
+                      重新生成
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -531,6 +567,17 @@ export default function MessageBubble({
                 </svg>
               </button>
             </div>
+            {reviewFeedback && (
+              <div
+                className={`w-full mt-1 text-[11.5px] px-2.5 py-1 rounded-lg border ${
+                  reviewFeedback.type === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                    : "bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-300"
+                }`}
+              >
+                {reviewFeedback.text}
+              </div>
+            )}
           </div>
         )}
       </div>

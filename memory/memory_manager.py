@@ -3,26 +3,29 @@
 
 把两块地基串成一条 user_id 贯穿的完整链路：
 
-    语义记忆（FactStore）   —— 长期事实，按 user_id 隔离
+    语义记忆（FactStore）   —— 长期事实（受人工准入/删除闸门约束 M），按 user_id 隔离
     情景记忆（EpisodicStore）—— 跨会话相关历史对话，按 user_id 隔离
 
-对外提供两个核心原语：
-    recall(user_id, query)   → 召回「长期事实 + 相关历史」，渲染为可注入上下文
-    remember(user_id, ...)   → 写入情景记忆 + 抽取长期事实
-
-所有方法均对 user_id 为空的情况安全降级（不落盘、返回空），
-因此上层可无条件调用，不必先判空。
+核心不变式支持：
+- INV-1 / INV-3：require_human_approval=True 时，remember/aremember 抽出的事实
+  只写入候选池 C（propose_candidates），绝不未经确认写入正式记忆 M。
+- INV-4：recall_session_snapshot 对同一 (user_id, session_id) 在整个会话内返回
+  字节恒定的快照，保障推理引擎 Prefix Cache 稳定命中；本轮写入仅对下一个新会话生效。
+- INV-7：所有渲染输出统一包裹 <untrusted_memory_data> 隔离边界与不可覆盖声明。
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import threading
 import warnings
 from dataclasses import dataclass, field
 from typing import Optional
 
+from config import get_agent_config
 from memory.episodic_store import EpisodicStore, get_episodic_store
 from memory.fact_extractor import extract_facts
 from memory.fact_store import FactStore, get_fact_store
+from memory.sanitize import wrap_untrusted_memory
 
 
 @dataclass
@@ -44,21 +47,28 @@ class MemoryContext:
             blocks.append(f"## 关于该用户的长期记忆\n{self.facts_text}")
         if self.episodes_text:
             blocks.append(f"## 相关历史对话片段\n{self.episodes_text}")
-        return "\n\n".join(blocks)
+        if not blocks:
+            return ""
+        return wrap_untrusted_memory("\n\n".join(blocks))
 
 
 class MemoryManager:
     """
-    记忆编排层：user_id 贯穿语义 + 情景记忆的召回与写回。
+    记忆编排层：user_id 贯穿语义 + 情景记忆的召回、快照冻结与候选写回。
     """
 
     def __init__(
         self,
         fact_store: Optional[FactStore] = None,
         episodic_store: Optional[EpisodicStore] = None,
+        require_human_approval: bool = False,
+        max_snapshot_sessions: int = 512,
     ):
         self.facts = fact_store or get_fact_store()
         self.episodes = episodic_store or get_episodic_store()
+        self.require_human_approval = bool(require_human_approval)
+        self._max_snapshot_sessions = max(16, int(max_snapshot_sessions))
+        self._session_snapshots: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._lock = threading.Lock()
 
     # ── 召回 ──
@@ -83,6 +93,66 @@ class MemoryManager:
             episodes=self.episodes.recall(user_id, query, top_k=max_episodes),
         )
 
+    def recall_session_snapshot(
+        self,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        max_facts: int = 20,
+        max_bytes: Optional[int] = None,
+    ) -> str:
+        """
+        INV-4: 会话内长期记忆快照字节恒定，保住 LLM Prefix Cache。
+        同一 (user_id, session_id) 首次渲染后冻结，后续轮次即使 M 变更也不改变本会话前缀；
+        新状态只在下一个新会话生效。
+        """
+        if not user_id:
+            return ""
+        if session_id:
+            cache_key = (user_id, session_id)
+            with self._lock:
+                if cache_key in self._session_snapshots:
+                    self._session_snapshots.move_to_end(cache_key)
+                    return self._session_snapshots[cache_key]
+
+        byte_limit = max_bytes if max_bytes is not None else get_agent_config().memory_index_max_bytes
+        facts_text = self.facts.render(user_id, max_facts=max_facts, max_bytes=byte_limit)
+        rendered = (
+            wrap_untrusted_memory(f"## 关于该用户的长期记忆\n{facts_text}")
+            if facts_text
+            else ""
+        )
+
+        if session_id:
+            cache_key = (user_id, session_id)
+            with self._lock:
+                self._session_snapshots[cache_key] = rendered
+                self._session_snapshots.move_to_end(cache_key)
+                while len(self._session_snapshots) > self._max_snapshot_sessions:
+                    self._session_snapshots.popitem(last=False)
+        return rendered
+
+    def clear_session_snapshot(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            keys = [k for k in self._session_snapshots if k[1] == session_id]
+            for k in keys:
+                del self._session_snapshots[k]
+
+    def render_episodes_block(
+        self,
+        user_id: Optional[str],
+        query: str,
+        top_k: int = 5,
+    ) -> str:
+        """渲染当轮动态检索的情景片段（放消息尾部，不污染稳定前缀）。"""
+        if not user_id:
+            return ""
+        ep_text = self.episodes.render(user_id, query, top_k=top_k)
+        if not ep_text:
+            return ""
+        return wrap_untrusted_memory(f"## 相关历史对话片段\n{ep_text}")
+
     # ── 同步写回（仅规则抽取） ──
     def remember(
         self,
@@ -93,10 +163,9 @@ class MemoryManager:
         extract_llm: bool = False,
     ) -> dict:
         """
-        写回记忆：情景记忆直接落盘；用户发言额外抽取长期事实。
-
-        ★ 修复 5a：同步路径只做规则抽取。extract_llm=True 时不再静默失效，
-          而是打 warning 并降级到规则抽取；如需 LLM 抽取请改用 aremember。
+        写回记忆：情景记忆直接落盘；用户发言抽取长期事实。
+        当 require_human_approval=True 时，抽取结果仅落入候选池 C（propose_candidates），
+        严禁绕过人工批准进入正式记忆 M。
         """
         if not user_id:
             return {"episodes": 0, "facts_added": 0}
@@ -105,16 +174,26 @@ class MemoryManager:
             self.episodes.append(user_id, session_id, role, content)
 
             facts_added = 0
+            candidates_proposed = 0
             if role == "user":
                 facts = extract_facts_sync(content, use_llm=extract_llm)
                 if facts:
-                    self.facts.upsert(user_id, facts)
-                    facts_added = len(facts)
+                    if self.require_human_approval:
+                        proposed = self.facts.propose_candidates(
+                            user_id, facts, source_session_id=session_id
+                        )
+                        candidates_proposed = len(proposed)
+                    else:
+                        self.facts.upsert(user_id, facts)
+                        facts_added = len(facts)
 
-            return {
+            res = {
                 "episodes": self.episodes.count(user_id),
                 "facts_added": facts_added,
             }
+            if self.require_human_approval:
+                res["candidates_proposed"] = candidates_proposed
+            return res
 
     # ── 异步写回（支持 LLM 抽取） ──
     async def aremember(
@@ -127,45 +206,46 @@ class MemoryManager:
     ) -> dict:
         """
         remember 的异步版本：支持 LLM 兜底抽取。
-
-        ★ 修复 5b：await 全部放在锁外，锁区内零 await，
-          避免 threading.Lock 在事件循环里阻塞其他协程。
+        await 全部放在锁外，锁区内零 await。
         """
         if not user_id:
             return {"episodes": 0, "facts_added": 0}
 
-        # 1) 锁外 await：异步事实抽取（可能调 LLM，耗时几十秒）
         facts: list[dict] = []
         if role == "user":
             try:
                 facts = await extract_facts(content, use_llm=extract_llm)
             except Exception as exc:
-                # 抽取失败不阻断主流程，降级为不写事实
                 warnings.warn(f"[MemoryManager] aremember 事实抽取失败: {exc}")
                 facts = []
 
-        # 2) 锁内原子写入：零 await，不阻塞事件循环
+        facts_added = 0
+        candidates_proposed = 0
         with self._lock:
             self.episodes.append(user_id, session_id, role, content)
             if facts:
-                self.facts.upsert(user_id, facts)
+                if self.require_human_approval:
+                    proposed = self.facts.propose_candidates(
+                        user_id, facts, source_session_id=session_id
+                    )
+                    candidates_proposed = len(proposed)
+                else:
+                    self.facts.upsert(user_id, facts)
+                    facts_added = len(facts)
 
-        return {
+        res = {
             "episodes": self.episodes.count(user_id),
-            "facts_added": len(facts),
+            "facts_added": facts_added,
         }
+        if self.require_human_approval:
+            res["candidates_proposed"] = candidates_proposed
+        return res
 
 
 # ============================================================
 # 同步事实抽取封装（供非异步上下文使用）
 # ============================================================
 def extract_facts_sync(text: str, use_llm: bool = False) -> list[dict]:
-    """
-    同步抽取事实（只走规则）。
-
-    ★ 修复 5a：use_llm=True 时显式打 warning 并降级，不再静默忽略。
-       真正需要 LLM 抽取请改用 MemoryManager.aremember（async）。
-    """
     from memory.fact_extractor import extract_facts_rules
 
     if use_llm:
@@ -186,5 +266,7 @@ _memory_manager: Optional[MemoryManager] = None
 def get_memory_manager() -> MemoryManager:
     global _memory_manager
     if _memory_manager is None:
-        _memory_manager = MemoryManager()
+        _memory_manager = MemoryManager(
+            require_human_approval=get_agent_config().memory_require_human_approval
+        )
     return _memory_manager

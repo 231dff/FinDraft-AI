@@ -123,6 +123,15 @@ export default function ChatArea({
     setReviewMap((prev) => ({ ...prev, [msgId]: decision }));
   };
 
+  const handleReviseRequest = (msg: ChatMessage, comment?: string) => {
+    const baseQuery = msg.query || "上一份研究草稿";
+    const note = (comment || "").trim();
+    const prompt = note
+      ? `针对上一轮问询「${baseQuery}」，人工复核批注为：「${note}」。请严格依据可溯源证据池补全并重新生成研究草稿。`
+      : `针对上一轮问询「${baseQuery}」，人工复核要求修订，请强化证据绑定与口径对齐后重新生成研究草稿。`;
+    sendMessage(prompt, { deepThink: false, webSearch: true });
+  };
+
   return (
     <div className="flex-1 flex h-screen overflow-hidden bg-[#F8FAFC] dark:bg-[#0B0F17] transition-colors">
       {/* 中央工作区 */}
@@ -262,6 +271,7 @@ export default function ChatArea({
                     externalReview={reviewMap[msg.id] ?? null}
                     onInspectEvidence={handleInspectEvidence}
                     onReviewUpdated={handleReviewUpdated}
+                    onReviseRequest={handleReviseRequest}
                   />
                 ))}
                 <div ref={bottomRef} className="h-4" />
@@ -293,6 +303,7 @@ export default function ChatArea({
         focusedEvidenceId={focusedEvidenceId}
         onClose={() => setDrawerOpen(false)}
         onReviewUpdated={handleReviewUpdated}
+        onReviseRequest={handleReviseRequest}
       />
     </div>
   );

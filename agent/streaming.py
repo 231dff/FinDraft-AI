@@ -150,6 +150,36 @@ async def run_stream_sse(
             guard = check_semantic_input_guard(user_query, history=history[:-1])
         if guard.blocked:
             refusal = f"抱歉，{guard.reason or '该请求不符合安全与合规边界'}，已拒绝处理。"
+            try:
+                blocked_trace = RunTrace(
+                    run_id=run_id,
+                    session_id=session_id,
+                    user_id=user_id or "",
+                    query=_safe_str(user_query),
+                    intent="compliance",
+                    skill_version=agent_cfg.skill_version,
+                    prompt_version=agent_cfg.prompt_version,
+                    model=model_override or "",
+                    stage_sequence=["blocked"],
+                    warnings=[guard.reason] if guard.reason else [],
+                    red_line_triggered=True,
+                    red_line_reasons=[guard.reason] if guard.reason else ["input_guard_blocked"],
+                    traceability_rate=1.0,
+                    confidence_level="low",
+                    deferred=True,
+                    latency_ms=0.0,
+                    tokens_used=count_tokens(refusal),
+                )
+                get_trace_store().save(blocked_trace)
+                get_audit_chain().append_step(
+                    trace_id=run_id,
+                    step_type="input_guard_blocked",
+                    input_text=_safe_str(user_query),
+                    output_text=refusal,
+                    metadata={"session_id": session_id, "reason": guard.reason or ""},
+                )
+            except Exception as exc:
+                print(f"[Trace/Audit] guard_blocked 保存失败: {exc}", file=sys.stderr, flush=True)
             yield _sse_event(
                 "meta_update",
                 {
@@ -195,14 +225,13 @@ async def run_stream_sse(
             },
         )
 
+        dynamic_episodes = ""
         if tdai_cfg.tdai_enabled:
             memory_context = await get_tdai_adapter().recall(user_id, session_id, user_query)
         else:
-            memory_context = (
-                get_memory_manager().recall(user_id, user_query).render()
-                if user_id
-                else ""
-            )
+            mm = get_memory_manager()
+            memory_context = mm.recall_session_snapshot(user_id, session_id) if user_id else ""
+            dynamic_episodes = mm.render_episodes_block(user_id, user_query) if user_id else ""
 
         stream = agent._react.astream_events(
             user_query,
@@ -219,6 +248,7 @@ async def run_stream_sse(
             router_model=router_model,
             router_api_base=router_api_base,
             router_api_key=router_api_key,
+            dynamic_episodes=dynamic_episodes,
         )
         aiter = stream.__aiter__()
 
@@ -508,8 +538,8 @@ async def run_stream_sse(
                     "deferred": validation.deferred,
                 },
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Trace/Audit] 保存失败: {exc}", file=sys.stderr, flush=True)
 
         answer = GeneratedAnswer(
             query=_safe_str(user_query),
@@ -583,19 +613,25 @@ async def run_stream_sse(
             agent._sessions[session_id] = history
         if user_id:
             get_user_store().set_history(user_id, session_id, agent._sessions[session_id])
+            try:
+                mm = get_memory_manager()
+                mm.remember(user_id, session_id, "user", _safe_str(user_query))
+                mm.remember(user_id, session_id, "assistant", answer.answer)
+            except Exception:
+                pass
             saved_to_history = True
 
     except Exception as exc:
         # 强化日志：确保 traceback 一定打到 stderr 且立即 flush
         try:
             traceback.print_exc(file=sys.stderr)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Trace/Audit] 保存失败: {exc}", file=sys.stderr, flush=True)
         try:
             sys.stderr.flush()
             sys.stdout.flush()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Trace/Audit] 保存失败: {exc}", file=sys.stderr, flush=True)
         yield _sse_event(
             "error",
             {"message": "服务发生内部错误，请稍后重试", "code": type(exc).__name__},

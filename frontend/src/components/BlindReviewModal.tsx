@@ -17,6 +17,12 @@ const INTENT_LABELS: Record<string, string> = {
   general: "通用问答",
 };
 
+const USABILITY_LABELS: Record<string, string> = {
+  adopt_direct: "可直接采纳",
+  minor_edit: "轻微修改采纳",
+  rewrite: "退回重写",
+};
+
 export default function BlindReviewModal({
   open,
   onClose,
@@ -35,8 +41,9 @@ export default function BlindReviewModal({
   const [comment, setComment] = useState("");
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [toast, setToast] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (keepBlindId?: string) => {
     setLoading(true);
     try {
       const [q, cal] = await Promise.all([
@@ -45,7 +52,12 @@ export default function BlindReviewModal({
       ]);
       setItems(q);
       setCalibration(cal);
-      setSelectedIdx(0);
+      if (keepBlindId) {
+        const idx = q.findIndex((it) => it.blind_id === keepBlindId);
+        setSelectedIdx(idx >= 0 ? idx : 0);
+      } else {
+        setSelectedIdx(0);
+      }
     } finally {
       setLoading(false);
     }
@@ -75,9 +87,11 @@ export default function BlindReviewModal({
   const handleGrade = async (usability: "adopt_direct" | "minor_edit" | "rewrite") => {
     if (!activeItem || submitting) return;
     setSubmitting(true);
+    setToast(null);
+    const currentBlindId = activeItem.blind_id;
     try {
       await submitBlindReview({
-        blind_id: activeItem.blind_id,
+        blind_id: currentBlindId,
         reviewer_id: reviewerId.trim() || "analyst_01",
         role,
         usability,
@@ -88,7 +102,18 @@ export default function BlindReviewModal({
       setComment("");
       setRedLineBreach(false);
       setFactualGrounded(true);
-      await refresh();
+      await refresh(filterStatus === "all" ? currentBlindId : undefined);
+      setToast({
+        type: "success",
+        text: `✓ 已提交 ${currentBlindId} 盲测打分（${USABILITY_LABELS[usability]}），PAVA 校准与审计链已更新`,
+      });
+      window.dispatchEvent(new Event("audit-chain-updated"));
+    } catch (e) {
+      console.error("[BlindReviewModal] submit failed", e);
+      setToast({
+        type: "error",
+        text: e instanceof Error ? e.message : "提交盲测失败，请稍后重试",
+      });
     } finally {
       setSubmitting(false);
     }
@@ -215,9 +240,18 @@ export default function BlindReviewModal({
                     <span className="font-mono font-semibold text-blue-600 dark:text-blue-400">
                       {item.blind_id}
                     </span>
-                    <span className="text-[10px] text-slate-400">
-                      {INTENT_LABELS[item.intent] || item.intent}
+                    <span
+                      className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                        item.annotations.length > 0
+                          ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                          : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                      }`}
+                    >
+                      {item.annotations.length > 0 ? `已审 ${item.annotations.length} 次` : "待审"}
                     </span>
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-slate-400">
+                    {INTENT_LABELS[item.intent] || item.intent}
                   </div>
                   <p className="mt-1 text-slate-700 dark:text-slate-200 line-clamp-2">
                     {item.query}
@@ -229,6 +263,17 @@ export default function BlindReviewModal({
 
           {/* 右列：草稿内容与盲测打分 */}
           <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            {toast && (
+              <div
+                className={`rounded-xl border px-3.5 py-2 text-xs font-medium ${
+                  toast.type === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                    : "bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-300"
+                }`}
+              >
+                {toast.text}
+              </div>
+            )}
             {!activeItem ? (
               <div className="h-full flex items-center justify-center text-sm text-slate-400">
                 请从左侧选择一个匿名研究草稿进行复核
@@ -347,6 +392,44 @@ export default function BlindReviewModal({
                     </button>
                   </div>
                 </div>
+
+                {activeItem.annotations.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-semibold text-slate-500">
+                      历史盲测签批记录 ({activeItem.annotations.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {activeItem.annotations.map((ann, idx) => (
+                        <div
+                          key={`${ann.reviewer_id}_${idx}`}
+                          className="rounded-lg border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#131926] px-3 py-2 text-xs space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                                {ann.reviewer_id}
+                              </span>
+                              <span className="text-[11px] text-slate-400">
+                                ({ann.role === "compliance_officer" ? "合规审核官" : "投研分析师"})
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10.5px] font-medium">
+                                {USABILITY_LABELS[ann.usability] || ann.usability}
+                              </span>
+                            </div>
+                            <span className="text-[10.5px] text-slate-400 tabular-nums">
+                              {new Date((ann.reviewed_at || 0) * 1000).toLocaleTimeString()}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                            <span>{ann.factual_grounded ? "✓ 数字引文落地" : "✗ 存在未落地内容"}</span>
+                            <span>{ann.red_line_breach ? "⚠ 触发越权红线" : "✓ 未触犯红线"}</span>
+                            {ann.comment && <span className="text-slate-700 dark:text-slate-300">批注：{ann.comment}</span>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </>
             )}
           </div>

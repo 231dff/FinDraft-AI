@@ -88,23 +88,24 @@ class SearchAgent:
             self._sessions[session_id] = restored
         history = self._sessions[session_id]
 
-        # 记忆召回：语义（长期事实）+ 情景（相关历史）→ 注入为 system 前缀
-        memory_ctx = self._memory.recall(user_id, user_query)
-        memory_context = memory_ctx.render() if user_id else ""
+        # 记忆召回：长期事实采用会话内字节恒定快照（INV-4），情景片段放消息尾部
+        memory_context = self._memory.recall_session_snapshot(user_id, session_id) if user_id else ""
+        dynamic_episodes = self._memory.render_episodes_block(user_id, user_query) if user_id else ""
 
         if agent_cfg.verbose:
             print(f"\n{'='*60}")
             print(f"[Agent] user={user_id}, session={session_id}, query={user_query[:80]}...")
             print(f"[Agent] 历史轮次: {len(history)//2}")
-            if memory_context:
-                print(f"[Agent] 记忆注入: {len(memory_ctx.facts)} 事实 / {len(memory_ctx.episodes)} 情景片段")
+            if memory_context or dynamic_episodes:
+                print(f"[Agent] 记忆注入: snapshot={len(memory_context)}B / episodes={len(dynamic_episodes)}B")
 
-        # 委托 ReactAgent 执行单轮（★ 传入 user_id）
+        # 委托 ReactAgent 执行单轮（★ 传入 user_id 与尾部动态情景）
         final_answer = await self._react.run(
             user_query,
             history,
             memory_context=memory_context,
             user_id=user_id,
+            dynamic_episodes=dynamic_episodes,
         )
 
         # 更新对话历史
@@ -145,6 +146,7 @@ class SearchAgent:
         return self._sessions.get(session_id, [])
 
     def clear_session(self, session_id: str) -> None:
-        """清除会话"""
+        """清除会话及关联的记忆前缀快照"""
         self._sessions.pop(session_id, None)
+        self._memory.clear_session_snapshot(session_id)
         self.deduplicator.clear()

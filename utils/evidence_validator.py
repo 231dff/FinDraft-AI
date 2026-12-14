@@ -56,10 +56,18 @@ class ValidationResult:
 # ============================================================
 # Per-request ContextVar 工作区（对标 Dexter scratchpad）
 # ============================================================
-_evidence_pool: ContextVar[list[EvidenceItem]] = ContextVar("evidence_pool", default=[])
-_calc_notes: ContextVar[list[str]] = ContextVar("calc_notes", default=[])
-_tool_trace: ContextVar[list[str]] = ContextVar("tool_trace", default=[])
-_stage_sequence: ContextVar[list[str]] = ContextVar("stage_sequence", default=[])
+_evidence_pool: ContextVar[Optional[list[EvidenceItem]]] = ContextVar("evidence_pool", default=None)
+_calc_notes: ContextVar[Optional[list[str]]] = ContextVar("calc_notes", default=None)
+_tool_trace: ContextVar[Optional[list[str]]] = ContextVar("tool_trace", default=None)
+_stage_sequence: ContextVar[Optional[list[str]]] = ContextVar("stage_sequence", default=None)
+
+
+def _ensure_list(var: ContextVar[Optional[list]], initial: Optional[list] = None) -> list:
+    val = var.get()
+    if val is None:
+        val = list(initial) if initial is not None else []
+        var.set(val)
+    return val
 
 _PERIOD_RE = re.compile(r"(20\d{2}\s*(?:年|[Qq][1-4]|半年度|一季报|中报|三季报|年报))")
 _CITATION_RE = re.compile(r"\[E(\d+)\]")
@@ -112,8 +120,8 @@ def record_evidence(
     period: str = "",
     tool_name: str = "search",
 ) -> EvidenceItem:
-    """向当前请求的证据池注册一条证据，返回分配好 ID（E1, E2...）的 EvidenceItem。"""
-    pool = list(_evidence_pool.get())
+    """向当前请求的证据池注册一条证据，原地 append 以兼容子协程浅拷贝 Context。"""
+    pool = _ensure_list(_evidence_pool)
     eid = f"E{len(pool) + 1}"
     clean_quote = (quote or "").strip()
     detected_period = period.strip() if period else extract_period_hint(clean_quote)
@@ -128,43 +136,43 @@ def record_evidence(
         tool_name=tool_name,
     )
     pool.append(item)
-    _evidence_pool.set(pool)
     return item
 
 
 def get_evidence_pool() -> list[EvidenceItem]:
-    return list(_evidence_pool.get())
+    val = _evidence_pool.get()
+    return list(val) if val is not None else []
 
 
 def record_calc_note(expression: str, result: str) -> None:
-    notes = list(_calc_notes.get())
+    notes = _ensure_list(_calc_notes)
     notes.append(f"{expression} = {result}")
-    _calc_notes.set(notes)
 
 
 def get_calc_notes() -> list[str]:
-    return list(_calc_notes.get())
+    val = _calc_notes.get()
+    return list(val) if val is not None else []
 
 
 def record_tool_trace(tool_name: str) -> None:
-    trace = list(_tool_trace.get())
+    trace = _ensure_list(_tool_trace)
     trace.append(tool_name)
-    _tool_trace.set(trace)
 
 
 def get_tool_trace() -> list[str]:
-    return list(_tool_trace.get())
+    val = _tool_trace.get()
+    return list(val) if val is not None else []
 
 
 def advance_stage(stage: str) -> None:
-    seq = list(_stage_sequence.get())
+    seq = _ensure_list(_stage_sequence, ["retrieval"])
     if not seq or seq[-1] != stage:
         seq.append(stage)
-    _stage_sequence.set(seq)
 
 
 def get_stage_sequence() -> list[str]:
-    return list(_stage_sequence.get())
+    val = _stage_sequence.get()
+    return list(val) if val is not None else []
 
 
 # ============================================================

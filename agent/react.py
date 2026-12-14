@@ -124,8 +124,8 @@ def _resolve_classifier_config(
     if router_model:
         return (
             router_model,
-            router_api_base or conn["base"],
-            router_api_key or api_cfg.llm_api_key.get_secret_value(),
+            router_api_base or api_base or conn["base"],
+            router_api_key or api_key or api_cfg.llm_api_key.get_secret_value(),
             "router",
         )
 
@@ -135,8 +135,8 @@ def _resolve_classifier_config(
     if env_model:
         return (
             env_model,
-            env_base or conn["base"],
-            env_key or api_cfg.llm_api_key.get_secret_value(),
+            env_base or api_base or conn["base"],
+            env_key or api_key or api_cfg.llm_api_key.get_secret_value(),
             "env",
         )
 
@@ -226,6 +226,10 @@ async def _resolve_intent(
 
     q_lower = q.lower()
     for intent, keywords in _INTENT_RULES:
+        if intent == "risk_scan" and any(
+            k in q_lower for k in ("营收", "毛利率", "净利润", "财报", "快照")
+        ):
+            return "equity_snapshot", "rule"
         if any(k in q_lower for k in keywords):
             return intent, "rule"
 
@@ -464,10 +468,19 @@ class ReactAgent:
         return dynamic_graph, dynamic_llm
 
     @staticmethod
-    def _to_messages(history=None, memory_context=None, status_bar=None) -> list[BaseMessage]:
+    def _to_messages(
+        history=None,
+        memory_context=None,
+        status_bar=None,
+        dynamic_episodes=None,
+    ) -> list[BaseMessage]:
+        """
+        INV-4 Prefix Cache 友好消息组装顺序：
+        1. 会话内恒定长期记忆快照 (memory_context) —— 稳定前缀
+        2. 压缩后的多轮历史 (history)             —— 增量稳定前缀
+        3. 动态尾部 (dynamic_episodes / status_bar / 分钟级时间) —— 每轮可变尾部
+        """
         messages: list[BaseMessage] = []
-        if status_bar:
-            messages.append(SystemMessage(content=f"【Agent 状态栏】{status_bar}"))
         if memory_context:
             messages.append(SystemMessage(content=memory_context))
         if history:
@@ -475,17 +488,26 @@ class ReactAgent:
             for msg in compressed:
                 role = msg.get("role", "")
                 content = msg.get("content", "")
-                if role == "user": messages.append(HumanMessage(content=content))
-                elif role == "assistant": messages.append(AIMessage(content=content))
-                elif role == "system": messages.append(SystemMessage(content=content))
+                if role == "user":
+                    messages.append(HumanMessage(content=content))
+                elif role == "assistant":
+                    messages.append(AIMessage(content=content))
+                elif role == "system":
+                    messages.append(SystemMessage(content=content))
+
+        if dynamic_episodes:
+            messages.append(SystemMessage(content=dynamic_episodes))
+        if status_bar:
+            messages.append(SystemMessage(content=f"【Agent 状态栏】{status_bar}"))
 
         cfg = get_agent_config()
-        try:
-            now = datetime.now(ZoneInfo(cfg.timezone))
-            time_str = now.strftime("%Y年%m月%d日 %H:%M:%S %A")
-            messages.append(SystemMessage(content=f"【当前时间】{time_str}（{cfg.timezone}）"))
-        except Exception:
-            pass
+        if cfg.inject_current_time and (status_bar is not None or dynamic_episodes is not None):
+            try:
+                now = datetime.now(ZoneInfo(cfg.timezone))
+                time_str = now.strftime("%Y年%m月%d日 %H:%M %A")
+                messages.append(SystemMessage(content=f"【当前时间】{time_str}（{cfg.timezone}）"))
+            except Exception:
+                pass
         return messages
 
     @staticmethod
@@ -526,6 +548,7 @@ class ReactAgent:
         router_model: Optional[str] = None,          # ★ Day 3.1
         router_api_base: Optional[str] = None,       # ★ Day 3.1
         router_api_key: Optional[str] = None,        # ★ Day 3.1
+        dynamic_episodes: Optional[str] = None,
     ) -> GeneratedAnswer:
         start = time.perf_counter()
         run_id = new_run_id()
@@ -575,6 +598,7 @@ class ReactAgent:
             history,
             memory_context=memory_context,
             status_bar=json.dumps(get_status_bar(), ensure_ascii=False),
+            dynamic_episodes=dynamic_episodes,
         )
         input_messages.append(HumanMessage(content=user_query))
 
@@ -692,6 +716,7 @@ class ReactAgent:
         router_model: Optional[str] = None,          # ★ Day 3.1
         router_api_base: Optional[str] = None,       # ★ Day 3.1
         router_api_key: Optional[str] = None,        # ★ Day 3.1
+        dynamic_episodes: Optional[str] = None,
     ):
         set_current_user_id(user_id or "")
         reset_tool_counts()
@@ -730,6 +755,7 @@ class ReactAgent:
             history,
             memory_context=memory_context,
             status_bar=json.dumps(get_status_bar(), ensure_ascii=False),
+            dynamic_episodes=dynamic_episodes,
         )
         input_messages.append(HumanMessage(content=user_query))
 

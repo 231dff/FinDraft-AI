@@ -61,18 +61,21 @@ export default function EvidenceDrawer({
   focusedEvidenceId,
   onClose,
   onReviewUpdated,
+  onReviseRequest,
 }: {
   open: boolean;
   message: ChatMessage | null;
   focusedEvidenceId?: string | null;
   onClose: () => void;
   onReviewUpdated?: (msgId: string, decision: ReviewDecision) => void;
+  onReviseRequest?: (msg: ChatMessage, comment?: string) => void;
 }) {
   const [comment, setComment] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localReview, setLocalReview] = useState<ReviewDecision | null>(
     message?.reviewDecision ?? null
   );
+  const [reviewFeedback, setReviewFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
@@ -103,6 +106,7 @@ export default function EvidenceDrawer({
   const handleReview = async (decision: "approved" | "needs_revision") => {
     if (!runId || !message || submitting) return;
     setSubmitting(true);
+    setReviewFeedback(null);
     try {
       const res = await submitReview({
         run_id: runId,
@@ -112,10 +116,22 @@ export default function EvidenceDrawer({
       });
       if (res?.ok && res.review_decision) {
         setLocalReview(res.review_decision);
+        setComment("");
         onReviewUpdated?.(message.id, res.review_decision);
+        setReviewFeedback({
+          type: "success",
+          text: decision === "approved" ? "✓ 已批准并写入 RunTrace 与 SHA-256 审计链" : "✎ 已标为需修改并写入 RunTrace 与 SHA-256 审计链",
+        });
+        window.dispatchEvent(new Event("audit-chain-updated"));
+      } else {
+        setReviewFeedback({ type: "error", text: "签批未生效，请重试" });
       }
     } catch (e) {
       console.error("[EvidenceDrawer] review failed", e);
+      setReviewFeedback({
+        type: "error",
+        text: e instanceof Error ? `${e.message}（若 Pod 刚重启，轨迹可能已清空，请重新提问）` : "提交复核失败，请重试",
+      });
     } finally {
       setSubmitting(false);
     }
@@ -313,7 +329,7 @@ export default function EvidenceDrawer({
             </div>
 
             {/* 4. HITL 复核决定 */}
-            {runId && (
+            {runId ? (
               <div className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-slate-50/70 dark:bg-[#141B29] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
@@ -333,6 +349,32 @@ export default function EvidenceDrawer({
                     <span className="text-[11px] text-slate-400">待复核</span>
                   )}
                 </div>
+
+                {activeReview && (
+                  <div className="rounded-lg border border-slate-200/80 dark:border-white/[0.08] bg-white/80 dark:bg-[#0B0F17] p-2 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+                    <div className="flex items-center justify-between text-slate-400">
+                      <span>复核人：{activeReview.reviewer === "compliance_officer" ? "合规审核官" : "投研分析师"}</span>
+                      <span className="tabular-nums">
+                        {new Date((activeReview.reviewed_at || 0) * 1000).toLocaleTimeString()}
+                      </span>
+                    </div>
+                    {activeReview.comment && (
+                      <div className="text-slate-700 dark:text-slate-200">批注：{activeReview.comment}</div>
+                    )}
+                  </div>
+                )}
+
+                {reviewFeedback && (
+                  <div
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      reviewFeedback.type === "success"
+                        ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300"
+                        : "bg-red-500/10 border-red-500/25 text-red-700 dark:text-red-300"
+                    }`}
+                  >
+                    {reviewFeedback.text}
+                  </div>
+                )}
 
                 <textarea
                   value={comment}
@@ -368,6 +410,20 @@ export default function EvidenceDrawer({
                     ✎ 退回修改
                   </button>
                 </div>
+
+                {activeReview?.decision === "needs_revision" && onReviseRequest && message && (
+                  <button
+                    type="button"
+                    onClick={() => onReviseRequest(message, activeReview.comment)}
+                    className="w-full py-1.5 rounded-lg text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white transition"
+                  >
+                    ↻ 按批注重新生成草稿
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-xl border border-dashed border-slate-200 dark:border-white/[0.08] p-3 text-[11.5px] text-slate-400 dark:text-slate-500">
+                当前消息为历史或缓存记录，未绑定本次运行轨迹，发起新问询后即可在此提交 HITL 签批。
               </div>
             )}
           </>

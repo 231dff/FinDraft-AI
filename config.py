@@ -228,6 +228,9 @@ class AgentConfig(BaseSettings):
     cheap_model: str = Field(default="qwen-turbo")
     strong_model: str = Field(default="qwen-max")
     deferral_min_dimensions: int = Field(default=3, ge=1, le=5)
+    memory_require_human_approval: bool = Field(default=True)
+    memory_index_max_bytes: int = Field(default=25600, ge=512)
+    memory_tombstone_retention_days: int = Field(default=30, ge=1)
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

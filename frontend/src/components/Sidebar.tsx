@@ -52,6 +52,11 @@ export default function Sidebar({ isOpen, onClose, onQuickPrompt }: SidebarProps
 
   useEffect(() => {
     getAuditStatus().then(setAuditStatus);
+    const onAuditUpdated = () => {
+      getAuditStatus().then(setAuditStatus);
+    };
+    window.addEventListener("audit-chain-updated", onAuditUpdated);
+    return () => window.removeEventListener("audit-chain-updated", onAuditUpdated);
   }, [sessions.length]);
 
   return (

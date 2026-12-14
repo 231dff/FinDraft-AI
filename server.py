@@ -840,24 +840,112 @@ async def delete_session(session_id: str, user_id: Optional[str] = None):
     return {"ok": True}
 
 # ============================================================
-# 记忆端点
+# 记忆端点（含人工准入/删除提案/Tombstone恢复治理）
 # ============================================================
+class MemoryDecisionRequest(BaseModel):
+    human_reply: str = Field(..., min_length=1, description="明确的人工审批意见（INV-1/2）")
+
+
+class MemoryDeleteNominationRequest(BaseModel):
+    reason: str = Field(default="", description="提名删除原因")
+
+
 @app.get("/api/memory/{user_id}")
 async def get_memory(user_id: str):
     mm = get_memory_manager()
     facts = mm.facts.get_facts(user_id)
     episodes = _list_episodes(mm, user_id)
+    candidates = mm.facts.list_candidates(user_id, status="pending")
+    delete_proposals = mm.facts.list_delete_proposals(user_id, status="pending")
+    tombstones = mm.facts.list_tombstones(user_id, include_restored=False)
     return {
         "user_id": user_id,
         "facts": facts,
         "episodes": episodes,
+        "candidates": candidates,
+        "delete_proposals": delete_proposals,
+        "tombstones": tombstones,
         "facts_count": len(facts),
         "episodes_count": len(episodes),
+        "candidates_count": len(candidates),
+        "delete_proposals_count": len(delete_proposals),
+        "tombstones_count": len(tombstones),
     }
+
 
 def _list_episodes(mm, user_id: str) -> list[dict]:
     eps = mm.episodes.list_episodes(user_id)
     return list(reversed(eps))
+
+
+@app.post("/api/memory/{user_id}/candidates/{candidate_id}/approve")
+async def approve_memory_candidate(user_id: str, candidate_id: str, body: MemoryDecisionRequest):
+    mm = get_memory_manager()
+    try:
+        item = mm.facts.approve_candidate(user_id, candidate_id, human_reply=body.human_reply, decided_by="human")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if item is None:
+        raise HTTPException(status_code=404, detail="未找到对应记忆候选")
+    return {"ok": True, "candidate": item}
+
+
+@app.post("/api/memory/{user_id}/candidates/{candidate_id}/reject")
+async def reject_memory_candidate(user_id: str, candidate_id: str, body: MemoryDecisionRequest):
+    mm = get_memory_manager()
+    try:
+        item = mm.facts.reject_candidate(user_id, candidate_id, human_reply=body.human_reply, decided_by="human")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if item is None:
+        raise HTTPException(status_code=404, detail="未找到对应记忆候选")
+    return {"ok": True, "candidate": item}
+
+
+@app.post("/api/memory/{user_id}/facts/{key}/nominate-delete")
+async def nominate_memory_delete(user_id: str, key: str, body: MemoryDeleteNominationRequest):
+    mm = get_memory_manager()
+    prop = mm.facts.nominate_delete(user_id, key, reason=body.reason)
+    if prop is None:
+        raise HTTPException(status_code=404, detail="未找到对应正式记忆")
+    return {"ok": True, "proposal": prop}
+
+
+@app.post("/api/memory/{user_id}/delete-proposals/{proposal_id}/approve")
+async def approve_memory_delete(user_id: str, proposal_id: str, body: MemoryDecisionRequest):
+    mm = get_memory_manager()
+    try:
+        prop = mm.facts.approve_delete(user_id, proposal_id, human_reply=body.human_reply, decided_by="human")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if prop is None:
+        raise HTTPException(status_code=404, detail="未找到对应删除提案或目标已移除")
+    return {"ok": True, "proposal": prop}
+
+
+@app.post("/api/memory/{user_id}/delete-proposals/{proposal_id}/reject")
+async def reject_memory_delete(user_id: str, proposal_id: str, body: MemoryDecisionRequest):
+    mm = get_memory_manager()
+    try:
+        prop = mm.facts.reject_delete(user_id, proposal_id, human_reply=body.human_reply, decided_by="human")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if prop is None:
+        raise HTTPException(status_code=404, detail="未找到对应删除提案")
+    return {"ok": True, "proposal": prop}
+
+
+@app.post("/api/memory/{user_id}/tombstones/{tombstone_id}/restore")
+async def restore_memory_tombstone(user_id: str, tombstone_id: str, body: MemoryDecisionRequest):
+    mm = get_memory_manager()
+    try:
+        tomb = mm.facts.restore_tombstone(user_id, tombstone_id, human_reply=body.human_reply, decided_by="human")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if tomb is None:
+        raise HTTPException(status_code=404, detail="未找到对应 Tombstone")
+    return {"ok": True, "tombstone": tomb}
+
 
 @app.delete("/api/memory/{user_id}")
 async def clear_memory(user_id: str):

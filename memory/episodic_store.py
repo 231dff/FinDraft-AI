@@ -180,10 +180,14 @@ class EpisodicStore:
         hits = self.recall(user_id, query, top_k=top_k, max_age_days=max_age_days)
         if not hits:
             return ""
+        from memory.sanitize import sanitize_memory_text
+
         lines = []
         for h in hits:
             speaker = "用户" if h.get("role") == "user" else "助手"
-            lines.append(f"- {speaker}: {h.get('content', '')}")
+            safe_content = sanitize_memory_text(str(h.get("content", "")), max_len=300)
+            if safe_content:
+                lines.append(f"- {speaker}: {safe_content}")
         return "\n".join(lines)
 
     # ── 读取 / 元信息 ──
