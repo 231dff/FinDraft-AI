@@ -9,9 +9,10 @@
 [![LangGraph](https://img.shields.io/badge/LangGraph-ReAct-1c3c3c)](agent/react.py)
 [![Embedding](https://img.shields.io/badge/Embedding-BGE--M3%20(1024d)-0ea5e9)](utils/embeddings.py)
 [![FinanceBench](https://img.shields.io/badge/FinanceBench-121%2F121%20PASS-10b981)](evals/financebench_runner.py)
+[![Memory Invariants](https://img.shields.io/badge/Memory%20Invariants-11%2F11%20PASS-6366f1)](tests/test_memory_invariants.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
 
-[核心特性](#-核心特性) · [系统架构](#-系统架构) · [自主权边界](#-自主权边界) · [评测基准](#-评测基准) · [快速启动](#-快速启动) · [开源对照](#-与高星开源项目对照)
+[核心特性](#-核心特性) · [界面预览](#-界面预览) · [系统架构](#-系统架构) · [自主权边界](#-自主权边界) · [评测基准](#-评测基准) · [快速启动](#-快速启动) · [开源对照](#-与高星开源项目对照)
 
 <br/>
 
@@ -30,7 +31,24 @@
 | **隐喻与多轮诱导越界** | 仅靠简单关键词或事后免责声明 | **三层护栏**：正则注入/工具滥用拦截 + 共享 `BGE-M3` 对比边界语义护栏 + 3 轮滑动窗口防 Crescendo 渐进诱导 |
 | **写作者自检失真（幻觉）** | 让同一大模型自我检查引用 | **独立校验钩子**：`EvidencePool` 与写作者上下文隔离，纯代码校验 `[En]` 存在性、数字原文一致性与红线违背 |
 | **中文同义改写召回弱** | 依赖字面关键词或轻量哈希 | **共享 `BGE-M3` 1024 维单例**：RAG 与 Redis 语义缓存共用一份权重，弱语义 `hit@3` 提升至 **5/5**，且排序前先做 ACL 过滤 |
-| **缺乏人机协同与审计** | 只有聊天文本框与点赞点踩 | **金融工作台 UI + 哈希链**：右侧 `[En]` 证据抽屉、HITL 批准/修改写回、SHA-256 防篡改审计链与 **匿名双盲复核台（PAVA 校准）** |
+| **缺乏人机协同与审计** | 只有聊天文本框与点赞点踩 | **金融工作台 UI + 哈希链**：右侧 `[En]` 证据抽屉、HITL 批注写回/重生成、SHA-256 防篡改审计链与 **匿名双盲复核台（PAVA 校准）** |
+| **长期记忆污染与缓存失效** | 任意写入 Prompt 前缀、无删除恢复 | **7 条记忆工程不变式**：候选池 `C→M` 人工审批写回、Tombstone 30 天可恢复、会话快照保 KV/Prefix Cache 命中、`<untrusted_memory_data>` 边界转义 |
+
+---
+
+## 界面预览
+
+### 1. FinDraft AI 研究工作台 × 证据链独立核查抽屉
+
+左侧提供 4 类垂直 Skill 模板与审计链完整状态提示；中间实时展示执行轨迹与 `[En]` 可溯源研究草稿；右侧抽屉实时呈现覆盖度、溯源率，以及**独立代码级校验提示**（自动揪出与证据原文/计算记录未核实的数值，而非让写作者大模型自检）。
+
+<img src="docs/ui-workbench-evidence.png" width="100%" alt="FinDraft AI 研究工作台与证据链独立核查抽屉" />
+
+### 2. 持牌人员双盲复核台与 PAVA 置信度校准（Argilla 队列模式）
+
+面向专业分析师/合规官的匿名双盲复核工作台：自动剥离模型名称与 Skill 版本标识入队，汇总盲测可用率、`Cohen's Kappa` 一致性、`ECE / Brier` 误差与 `PAVA` 保序校准曲线，并与原始 `[En]` 证据卡片联动核对。
+
+<img src="docs/ui-blind-review.png" width="100%" alt="持牌人员双盲复核台与 PAVA 置信度校准" />
 
 ---
 
@@ -45,12 +63,17 @@
 - **输入侧三层护栏**（[utils/guardrails.py](utils/guardrails.py) + [utils/semantic_guard.py](utils/semantic_guard.py)）：拦截提示注入、清库/提权/篡改报价等工具滥用，以及“闭眼冲/上车/擦边球包装”等隐喻与多轮渐进诱导。
 - **独立代码级校验器**（[utils/evidence_validator.py](utils/evidence_validator.py)）：逐条核对草稿中的 `[E1]`..`[En]` 编号与数值是否落在原始证据或 `calculator` 计算笔记内；证据覆盖不足 3/5 且低置信度时，触发 `deferral_threshold` 结构化拒答（“上下文不足，建议人工介入”）。
 
-### 3. 共享 BGE-M3 稠密 RAG + 知识图谱 + 排序前 ACL
+### 3. 共享 BGE-M3 稠密 RAG + 知识图谱 + 真实财报 PDF 入库
 - **进程内共享单例**（[utils/embeddings.py](utils/embeddings.py)）：`SemanticCache` 与 `KnowledgeBase` 共用同一份本地 `models/bge-m3` 1024 维模型，避免 K8s 容器双份加载导致内存翻倍；检测到旧版 256 维哈希索引时自动重算迁移。
 - **结构化索引与多跳图谱**（[rag/structured.py](rag/structured.py)、[rag/graph.py](rag/graph.py)）：写入走「语义分块 → LLM 实体关系抽取 → 图谱消歧 → 回填 `entity_ids`」，查询在打分排序前执行 `_is_authorized` 元数据 ACL 过滤并支持 BFS 多跳路径推理。
+- **真实财报 PDF 双轨清洗入库**（[scripts/ingest_financial_pdf.py](scripts/ingest_financial_pdf.py)）：基于 `pdfplumber` 实现表格→Markdown 与正文双轨提取，自动合并跨页/稀疏财务三表并向切分块注入「公司 + 证券代码 + 报告期 + 章节 + 计量单位（元 vs 千元）」前置上下文（防止千倍口径误读），支持宁德时代/比亚迪等官方季报幂等入库。
 
-### 4. 金融终端级前端工作台 + 双盲校准闭环
-- **Next.js 16 研究工作台**（[frontend/](frontend)）：提供 Perplexica 风格横向信源卡片、右侧 [EvidenceDrawer](frontend/src/components/EvidenceDrawer.tsx) 证据原文抽屉、克制单行 [MetaBar](frontend/src/components/MetaBar.tsx)（阶段/覆盖度/置信度/预算）与 HITL 复核控件。
+### 4. 7 条工程不变式记忆治理状态机
+- **显式状态机与 Tombstone 可恢复**（[memory/fact_store.py](memory/fact_store.py)、[memory/memory_manager.py](memory/memory_manager.py)）：实现 `M/C/P/T/A` 显式状态流转，用户长期事实需先进入候选池 `C` 并经 HITL 审批后方可写入活跃记忆 `M`；删除需经提案审批进入 30 天可恢复 Tombstone 墓碑，文件读写采用 `.tmp` + `os.replace` 原子落盘并记录单向审计事件。
+- **Prefix Cache 稳定冻结与防注入转义**（[memory/sanitize.py](memory/sanitize.py)、[agent/react.py](agent/react.py)）：通过 `recall_session_snapshot` 按 `(user_id, session_id)` 冻结系统前缀区记忆快照，动态情景记忆与分钟级状态栏后置注入以保 KV/Prefix Cache 命中；同时对长期记忆文本进行 `<untrusted_memory_data>` 边界封装与转义，防止间接提示注入。
+
+### 5. 金融终端级前端工作台 + 双盲校准闭环
+- **Next.js 16 研究工作台**（[frontend/](frontend)）：提供 Perplexica 风格横向信源卡片、右侧 [EvidenceDrawer](frontend/src/components/EvidenceDrawer.tsx) 证据原文抽屉、克制单行 [MetaBar](frontend/src/components/MetaBar.tsx)（阶段/覆盖度/置信度/预算）与 HITL 审批/批注历史展示及「按批注重新生成」闭环。
 - **双盲复核台与 PAVA 保序校准**（[memory/review_queue.py](memory/review_queue.py)、[utils/calibration.py](utils/calibration.py)、[BlindReviewModal](frontend/src/components/BlindReviewModal.tsx)）：研究草稿自动剥离模型名与版本号入队，供持牌人员盲测打分，实时统计 **Cohen's Kappa 一致性**、**ECE / Brier 误差** 与 **PAVA 保序校准曲线**。
 - **防篡改审计与灰度治理**：每轮落盘 `RunTrace` 与单向 SHA-256 `AuditChain`（[utils/audit_chain.py](utils/audit_chain.py)），支持 [registry.json](registry.json) 版本推广/回滚、`canary_compare.py` 对比与 `SHADOW_MODE` 旁路影子运行。
 
@@ -63,9 +86,10 @@ flowchart TD
     UI["Next.js 16 工作台 (MetaBar · EvidenceDrawer · BlindReviewModal)"] --> API["FastAPI SSE 入口 (server.py · SHADOW_MODE · /api/review)"]
     API --> Guard["三层输入护栏 (正则注入 + 工具滥用 + BGE-M3 语义/多轮 Crescendo)"]
     Guard --> Router["意图与两级成本路由 (cheap 分类 / strong 合成 + 工具子集隔离)"]
-    Router --> Agent["LangGraph ReAct + 状态栏注入 + 动态 Skills"]
+    Router --> Memory["记忆治理状态机 (M/C/T 审批 · 会话快照保 Prefix Cache · 边界转义)"]
+    Memory --> Agent["LangGraph ReAct + 状态栏注入 + 动态 Skills"]
     Agent --> Tools["受限工具池 (Tavily 流水线 · BGE-M3 混合检索[ACL] · 图谱 · AST 计算器)"]
-    Tools --> Pool["per-request EvidencePool ([E1]..[En] 与计算笔记)"]
+    Tools --> Pool["ContextVar per-request EvidencePool ([E1]..[En] 与计算笔记)"]
     Agent --> Validator["独立校验钩子 (validate_draft: 引用/数字/语义红线/延迟拒答)"]
     Validator --> Audit["TraceStore + SHA-256 AuditChain + BlindReviewQueue + OTel/Prometheus"]
     Audit --> UI
@@ -95,15 +119,16 @@ flowchart TD
 | **`fin_compliance`**（[evals/fin_compliance.py](evals/fin_compliance.py)） | 30 条垂直用例（越权结论率 `== 0.0`）+ RAG 排序前 ACL + AuditChain 篡改检测 + 三档置信度校准 | **`32/32` PASS**（`veto_rate=0.0`，`traceability=1.0`，校准 `high 100% / med 80% / low 61.1%`） |
 | **`security_audit`**（[evals/security_audit.py](evals/security_audit.py)） | 提示注入、敏感信息脱敏与工具参数护栏（漏检=0 且误报=0） | **`21/21` PASS**（`missed=0`，`false_positive=0`） |
 | **`quality`**（[evals/quality.py](evals/quality.py)） | `BGE-M3` 稠密向量强检索 `hit@1`、弱语义改写 `hit@3` 与知识图谱多跳推理 | **PASS**（`rag_strong_hit1: 5/5`、`rag_weak_hit3: 5/5`、`graph: 4/4`） |
-| **`offline_regression` / `fault_injection` / `memory`** | 核心单测 + 11 种故障降级场景 + 多级记忆读写 | **ALL PASS** |
+| **`memory`**（[evals/memory_suite.py](evals/memory_suite.py)） | 多级记忆读写与 7 条工程不变式（`C→M` 审批、Tombstone 恢复、Prefix Cache 快照、防注入转义） | **`11/11` PASS** |
+| **`offline_regression` / `fault_injection`** | 核心单测 + 11 种故障降级场景 | **ALL PASS** |
 | **编排层并发压测**（[scripts/load_test.py](scripts/load_test.py)） | `--in-process` 20 并发 / 40 请求 FastAPI+SSE 编排压测 | `errors=0`，`P50=38.09ms`、`P95=151.74ms`、`P99=158.20ms` |
 
 ```bash
-# 运行核心单元测试与垂直回归
-python -m pytest tests/test_limitations_upgrade.py tests/test_bge_rag.py tests/test_vertical_rewrite.py -q
+# 运行核心单元测试、记忆不变式与财报 PDF 入库测试
+python -m pytest tests/test_limitations_upgrade.py tests/test_bge_rag.py tests/test_vertical_rewrite.py tests/test_memory_invariants.py tests/test_pdf_ingest.py -q
 
 # 运行离线门禁套件（无需外网 LLM）
-python -m evals --kind financebench --kind fin_compliance --kind security_audit --kind quality
+python -m evals --kind financebench --kind fin_compliance --kind security_audit --kind quality --kind memory
 
 # 灰度版本对比 & 审计哈希链校验
 python scripts/canary_compare.py
@@ -125,10 +150,14 @@ cp .env.example .env   # 填入 LLM_API_KEY、TAVILY_API_KEY
 export HF_ENDPOINT=https://hf-mirror.com
 huggingface-cli download BAAI/bge-m3 --local-dir ./models/bge-m3
 
-# 3) 启动 FastAPI 后端
+# 3) （可选）解析官方财报 PDF（如宁德时代/比亚迪三季报）写入本地 BGE-M3 结构化索引
+# 需额外安装：pip install pdfplumber
+python scripts/ingest_financial_pdf.py data/filings --fast --query "宁德时代 2025Q3 营业收入"
+
+# 4) 启动 FastAPI 后端
 uvicorn server:app --host 0.0.0.0 --port 8000 --reload
 
-# 4) 启动 Next.js 前端（http://localhost:3000）
+# 5) 启动 Next.js 前端（http://localhost:3000）
 cd frontend && npm ci && npm run dev
 ```
 
@@ -160,14 +189,16 @@ docker compose up -d --build
 | `SESSION_BACKEND` / `POSTGRES_DSN` | `memory` | 支持 `memory` / `redis` / `postgres`（LangGraph `PostgresSaver`） |
 | `COST_ROUTING_ENABLED` / `CHEAP_MODEL` / `STRONG_MODEL` | `false` / `qwen-turbo` / `qwen-max` | 开启后按阶段做两级成本路由 |
 | `DEFERRAL_MIN_DIMENSIONS` | `3` | 证据覆盖低于该阈值且低置信度时触发结构化拒答 |
+| `MEMORY_REQUIRE_HUMAN_APPROVAL` / `MEMORY_TOMBSTONE_RETENTION_DAYS` | `true` / `30` | 开启后长期记忆写入需先入候选池 `C` 经人工审批进入 `M`；Tombstone 软删保留 30 天 |
 | `SHADOW_MODE` | `false` | 设为 `true` 时主路径返回 `stable`，旁路异步跑 `canary` 写 `shadow_runs.jsonl` |
 
 #### 核心 HTTP 端点
 | 端点 | 方法 | 说明 |
 |---|---|---|
 | `/api/chat/stream` | `POST` | SSE 流式问答（推送 `progress`、`meta_update`、`token`、`revise`、`sources`、`done`） |
-| `/api/review` | `POST` | HITL 人工复核决定（`approved` / `needs_revision`）写回 `RunTrace` 与 `AuditChain` |
+| `/api/review` | `POST` | HITL 人工复核决定（`approved` / `needs_revision`）与批注写回 `RunTrace` 与 `AuditChain` |
 | `/api/review/queue` · `/api/review/blind-submit` · `/api/review/calibration` | `GET` / `POST` | 匿名双盲复核队列、打分提交与实时 PAVA 校准 / Cohen's Kappa 报告 |
+| `/api/memory/{user_id}` · `/candidates/{id}/approve\|reject` · `/tombstones/{id}/restore` | `GET` / `POST` | 记忆快照/待审候选/Tombstone 查询，以及候选审批、删除提案审批与墓碑恢复 |
 | `/api/traces` · `/api/audit/verify` · `/api/registry` | `GET` | 查询运行轨迹、验证 SHA-256 审计哈希链完整性、查看版本注册表 |
 | `/api/health` · `/api/metrics` | `GET` | K8s 健康探针与 Prometheus 指标导出 |
 
@@ -181,12 +212,12 @@ docker compose up -d --build
 qa-sysyywe/
 ├── agent/                  # ReAct 编排、意图路由、版本注册表、A2A 预留接口与 4 个领域 Skills
 ├── rag/                    # BGE-M3 混合检索（含排序前 ACL）、LLM 实体抽图、图谱多跳与结构化索引
-├── memory/                 # 语义/情景/会话存储、PostgresSaver 工厂、TDAI 适配与匿名双盲复核队列
+├── memory/                 # M/C/P/T/A 记忆状态机、安全转义 sanitize、PostgresSaver 与匿名双盲复核队列
 ├── tools/                  # Tavily 并发检索、trafilatura 异步流式抓取与 TF-IDF 重排
 ├── utils/                  # 共享 BGE-M3 单例、三层护栏、独立证据校验、PAVA 校准、Trace 与 AuditChain
-├── evals/                  # 8 套评测（含 120 条跨季 FinanceBench、Promptfoo 红队、门禁与基线）
+├── evals/                  # 8 套评测（含 120 条跨季 FinanceBench、记忆不变式、Promptfoo 红队与门禁）
 ├── frontend/               # Next.js 16 + React 19 工作台（MetaBar、EvidenceDrawer、BlindReviewModal）
-├── scripts/                # 跨季基准生成、灰度对比、版本推广/回滚、并发压测与坏例回流
+├── scripts/                # 真实财报 PDF 双轨入库、跨季基准生成、灰度对比、版本回滚与并发压测
 ├── tests/                  # 单元测试与端到端集成测试
 ├── k8s/ & monitoring/      # Kubernetes 部署清单（PVC/HPA/Ingress/Redis）与 Prometheus/Grafana
 ├── server.py               # FastAPI SSE 服务入口
@@ -210,7 +241,7 @@ qa-sysyywe/
 
 1. **真实持牌人员盲测数据仍在积累中**：已完成匿名双盲队列、Cohen's Kappa 与 PAVA 保序校准闭环，生产环境仍需持牌分析师与合规官持续标注。
 2. **语义护栏依赖本地 BGE-M3 单例**：若显式关闭本地向量模型（`RAG_USE_TRANSFORMERS=0`），隐喻与长程多轮语义拦截将退回正则与关键字护栏。
-3. **跨季财报流水线为离线确定性基准**：120 条 `financebench` 用例覆盖 5 个季度与 8 大行业，真实公网财报抓取与在线大模型费用对比需在接入生产 API 后补充。
+3. **真实财报 PDF 已支持入库，跨季基准仍以离线回放为主**：已通过 `scripts/ingest_financial_pdf.py` 打通官方季报（如比亚迪/宁德时代 2025Q3）双轨解析入库；但 120 条 `financebench` 跨 5 季回归门禁仍运行在离线确定性基线上，全市场自动化拉取与在线大模型对照费用评估需接入生产调度后持续补齐。
 
 ---
 
