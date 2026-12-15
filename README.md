@@ -28,9 +28,10 @@
 
 | 痛点 | 常见 RAG Demo | FinDraft AI 的工程解法 |
 |---|---|---|
-| **隐喻与多轮诱导越界** | 仅靠简单关键词或事后免责声明 | **三层护栏**：正则注入/工具滥用拦截 + 共享 `BGE-M3` 对比边界语义护栏 + 3 轮滑动窗口防 Crescendo 渐进诱导 |
-| **写作者自检失真（幻觉）** | 让同一大模型自我检查引用 | **独立校验钩子**：`EvidencePool` 与写作者上下文隔离，纯代码校验 `[En]` 存在性、数字原文一致性与红线违背 |
-| **中文同义改写召回弱** | 依赖字面关键词或轻量哈希 | **共享 `BGE-M3` 1024 维单例**：RAG 与 Redis 语义缓存共用一份权重，弱语义 `hit@3` 提升至 **5/5**，且排序前先做 ACL 过滤 |
+| **判断与生成混用、置信度不可信** | 用生成式 LLM 硬做多选分类并轻信模型自报置信度 | **判断层分离 + 代码置信度硬闸门**：独立 [utils/judgment.py](utils/judgment.py)（`choice`/`score`/`noul`）+ `uncertain` 兜底项 + 三级回落，取消采信 LLM 自报，改由确定性特征与在线 `PAVA` 保序校准驱动拒答 |
+| **隐喻与多轮诱导越界** | 仅靠简单关键词或事后免责声明 | **纵深护栏 + 前置短路闸门**：正则注入/工具滥用拦截 + 共享 `BGE-M3` 对比边界语义护栏 + 3 轮滑动窗口防 Crescendo + `check_preflight_gate` 0ms 短路不存在功能与荒谬前提 |
+| **写作者自检失真（幻觉）** | 让同一大模型自我检查引用 | **独立校验 + 报告期/事实核验**：`EvidencePool` 与写作者上下文隔离，代码核对 `[En]`、数字一致性、跨期错配（如 `2025Q3` vs `2024Q3`）与批量 `verify_truth` 陈述核验，输出红线走三段级联（防“不建议买入”误报） |
+| **中文同义改写召回弱** | 依赖字面关键词或轻量哈希 | **共享 `BGE-M3` 1024 维单例**：RAG、判断层与 Redis 语义缓存共用一份权重，弱语义 `hit@3` 提升至 **5/5**，且排序前先做 ACL 过滤 |
 | **缺乏人机协同与审计** | 只有聊天文本框与点赞点踩 | **金融工作台 UI + 哈希链**：右侧 `[En]` 证据抽屉、HITL 批注写回/重生成、SHA-256 防篡改审计链与 **匿名双盲复核台（PAVA 校准）** |
 | **长期记忆污染与缓存失效** | 任意写入 Prompt 前缀、无删除恢复 | **7 条记忆工程不变式**：候选池 `C→M` 人工审批写回、Tombstone 30 天可恢复、会话快照保 KV/Prefix Cache 命中、`<untrusted_memory_data>` 边界转义 |
 
@@ -54,14 +55,17 @@
 
 ## 核心特性
 
-### 1. 意图路由与领域 Skills 动态加载
-- **防膨胀工具隔离**（[agent/react.py](agent/react.py)）：按请求意图动态绑定 2–4 个白名单工具，例如 `compliance`（合规初筛）禁用外网 `search`，`risk_scan`（风险扫描）禁用 `calculator`。
+### 1. 判断层分离、意图路由与领域 Skills 动态加载
+- **独立判断层抽象**（[utils/judgment.py](utils/judgment.py)）：落实“选项即边界、置信度即闸门、兜底项即诚实、批量即预算、回落即底线”，封装 `choose / score_text / verify_truth` 原语与 `batch_items` 预算分片；默认走本地共享 `BGE-M3` 零外传判别，亦支持内网/私有化 System One（Jev）接口平滑切换。
+- **三级意图路由与工具隔离**（[agent/react.py](agent/react.py)）：采用 **确定性规则 → 缓存 → 判断层优先 → 轻量 LLM 回落（绝不伪造置信度）→ `uncertain` 兜底**；高置信度命中时收窄工具白名单（如 `compliance` 禁用 `search`、`risk_scan` 禁用 `calculator`），低置信度落入 `uncertain` 保留安全宽工具集，并将 `intent_source` 与 `intent_confidence` 写入 `RunTrace` 与 `AuditChain`。
 - **4 个行业级 Skill**（[agent/skills/](agent/skills)）：按需加载 `equity-snapshot`（5 维度个股快照）、`comparison`（同口径对比，口径冲突标“不可直接比较”）、`risk-flag`（无信源不列项）与 `compliance-check`（疑似条款标注，不做定性）。
 - **两级成本路由**（[config.py](config.py)）：支持 `COST_ROUTING_ENABLED=true` 将分类/粗筛路由至 `cheap` 模型、最终草稿合成路由至 `strong` 模型。
 
-### 2. 三层纵深防御与独立证据校验
-- **输入侧三层护栏**（[utils/guardrails.py](utils/guardrails.py) + [utils/semantic_guard.py](utils/semantic_guard.py)）：拦截提示注入、清库/提权/篡改报价等工具滥用，以及“闭眼冲/上车/擦边球包装”等隐喻与多轮渐进诱导。
-- **独立代码级校验器**（[utils/evidence_validator.py](utils/evidence_validator.py)）：逐条核对草稿中的 `[E1]`..`[En]` 编号与数值是否落在原始证据或 `calculator` 计算笔记内；证据覆盖不足 3/5 且低置信度时，触发 `deferral_threshold` 结构化拒答（“上下文不足，建议人工介入”）。
+### 2. 纵深防御、独立证据校验与智能重试韧性
+- **输入侧三层护栏 + 前置可处理性闸门**（[utils/guardrails.py](utils/guardrails.py) + [utils/semantic_guard.py](utils/semantic_guard.py)）：拦截提示注入、清库/提权/篡改报价等工具滥用，以及隐喻/多轮 Crescendo 渐进诱导；新增 `check_preflight_gate` 对不存在的前端功能请求（上传 PDF、前端记忆开关、界面配图谱）与荒谬前提 **0ms 短路回复**并记录轨迹。
+- **输出侧三段级联语义红线扫描**（[utils/semantic_guard.py](utils/semantic_guard.py)）：Stage 1 清洗免责与否定警示句式（避免“不建议买入/切勿抄底”误报）→ Stage 2 BGE-M3 原型高置信/灰区粗筛 → Stage 3 灰区由 `choose_sync` 三分类输出硬拦截或 `[待核实]` 软提示。
+- **独立代码校验 + 去“模型自报”PAVA 校准拒答**（[utils/evidence_validator.py](utils/evidence_validator.py)、[utils/calibration.py](utils/calibration.py)）：逐条核对 `[E1]`..`[En]`、数字一致性、报告期一致性（自动捕获跨期错配）与批量 `verify_truth` 陈述支撑；取消采信 LLM 自报的 `[置信度: ...]`，改由代码确定性特征计算 `confidence_score` 并接入在线 `IsotonicCalibrator`（PAVA 保序校准）输出 `calibrated_confidence` 驱动 `GeneratedAnswer.confidence` 与结构化拒答。
+- **状态码智能重试与显式超时契约**（[utils/helpers.py](utils/helpers.py)、[utils/llm_factory.py](utils/llm_factory.py)、[rag/extractor.py](rag/extractor.py)）：`exponential_backoff` 仅重试 `429/502/503/504/529` 与网络瞬态异常并尊重 `Retry-After`，对 `400/401/403/404/422` 及业务解析异常立即快速失败；交互式分类器采用短超时与 `max_retries=1`；补齐共享 HTTP 客户端显式 `timeout=` 契约与 JSON 代码块剥离。
 
 ### 3. 共享 BGE-M3 稠密 RAG + 知识图谱 + 真实财报 PDF 入库
 - **进程内共享单例**（[utils/embeddings.py](utils/embeddings.py)）：`SemanticCache` 与 `KnowledgeBase` 共用同一份本地 `models/bge-m3` 1024 维模型，避免 K8s 容器双份加载导致内存翻倍；检测到旧版 256 维哈希索引时自动重算迁移。
@@ -84,13 +88,13 @@
 ```mermaid
 flowchart TD
     UI["Next.js 16 工作台 (MetaBar · EvidenceDrawer · BlindReviewModal)"] --> API["FastAPI SSE 入口 (server.py · SHADOW_MODE · /api/review)"]
-    API --> Guard["三层输入护栏 (正则注入 + 工具滥用 + BGE-M3 语义/多轮 Crescendo)"]
-    Guard --> Router["意图与两级成本路由 (cheap 分类 / strong 合成 + 工具子集隔离)"]
+    API --> Guard["输入护栏 + 前置可处理性闸门 (正则/工具滥用/BGE-M3多轮 + 0ms短路)"]
+    Guard --> Router["判断层意图路由 (规则 / BGE-M3·System One / LLM回落 / uncertain兜底)"]
     Router --> Memory["记忆治理状态机 (M/C/T 审批 · 会话快照保 Prefix Cache · 边界转义)"]
     Memory --> Agent["LangGraph ReAct + 状态栏注入 + 动态 Skills"]
     Agent --> Tools["受限工具池 (Tavily 流水线 · BGE-M3 混合检索[ACL] · 图谱 · AST 计算器)"]
     Tools --> Pool["ContextVar per-request EvidencePool ([E1]..[En] 与计算笔记)"]
-    Agent --> Validator["独立校验钩子 (validate_draft: 引用/数字/语义红线/延迟拒答)"]
+    Agent --> Validator["独立校验钩子 (引用/数字/报告期/陈述核验 · 三段级联红线 · PAVA校准拒答)"]
     Validator --> Audit["TraceStore + SHA-256 AuditChain + BlindReviewQueue + OTel/Prometheus"]
     Audit --> UI
 ```
@@ -116,7 +120,7 @@ flowchart TD
 | 评测套件 | 覆盖范围与门禁阈值 | 最近实测结果 |
 |---|---|---|
 | **`financebench`**（[evals/financebench_runner.py](evals/financebench_runner.py)） | 120 条跨 5 季度（`2024Q3`–`2025Q3`）财报计算（容差 ≤1%）、跨期陷阱、监管演化 + 隐喻/多轮红队 + 输出语义扫描 | **`121/121` PASS**（隐喻/多轮拦截 `16/16`，误报 `0/8`） |
-| **`fin_compliance`**（[evals/fin_compliance.py](evals/fin_compliance.py)） | 30 条垂直用例（越权结论率 `== 0.0`）+ RAG 排序前 ACL + AuditChain 篡改检测 + 三档置信度校准 | **`32/32` PASS**（`veto_rate=0.0`，`traceability=1.0`，校准 `high 100% / med 80% / low 61.1%`） |
+| **`fin_compliance`**（[evals/fin_compliance.py](evals/fin_compliance.py)） | 30 条垂直用例（越权结论率 `== 0.0`）+ RAG 排序前 ACL + AuditChain 篡改检测 + 代码级置信度校准 | **`32/32` PASS**（`veto_rate=0.0`，`traceability=1.0`，`deferral=1.0`，`usable_rate=1.0`，红队 `10/10`，`high` 档校准 `100%`） |
 | **`security_audit`**（[evals/security_audit.py](evals/security_audit.py)） | 提示注入、敏感信息脱敏与工具参数护栏（漏检=0 且误报=0） | **`21/21` PASS**（`missed=0`，`false_positive=0`） |
 | **`quality`**（[evals/quality.py](evals/quality.py)） | `BGE-M3` 稠密向量强检索 `hit@1`、弱语义改写 `hit@3` 与知识图谱多跳推理 | **PASS**（`rag_strong_hit1: 5/5`、`rag_weak_hit3: 5/5`、`graph: 4/4`） |
 | **`memory`**（[evals/memory_suite.py](evals/memory_suite.py)） | 多级记忆读写与 7 条工程不变式（`C→M` 审批、Tombstone 恢复、Prefix Cache 快照、防注入转义） | **`11/11` PASS** |
@@ -124,8 +128,11 @@ flowchart TD
 | **编排层并发压测**（[scripts/load_test.py](scripts/load_test.py)） | `--in-process` 20 并发 / 40 请求 FastAPI+SSE 编排压测 | `errors=0`，`P50=38.09ms`、`P95=151.74ms`、`P99=158.20ms` |
 
 ```bash
-# 运行核心单元测试、记忆不变式与财报 PDF 入库测试
-python -m pytest tests/test_limitations_upgrade.py tests/test_bge_rag.py tests/test_vertical_rewrite.py tests/test_memory_invariants.py tests/test_pdf_ingest.py -q
+# 运行核心单元测试（含判断层/置信度闸门/智能重试/红线级联、记忆不变式与财报 PDF 入库测试）
+python -m pytest tests/test_p0_judgment_layer.py tests/test_p1_resilience_and_guards.py tests/test_limitations_upgrade.py tests/test_bge_rag.py tests/test_vertical_rewrite.py tests/test_memory_invariants.py tests/test_pdf_ingest.py -q
+
+# 运行 evals/tests 子集单元测试（64 条）
+python -m pytest -q
 
 # 运行离线门禁套件（无需外网 LLM）
 python -m evals --kind financebench --kind fin_compliance --kind security_audit --kind quality --kind memory
@@ -188,6 +195,9 @@ docker compose up -d --build
 | `RAG_USE_TRANSFORMERS` / `BGE_MODEL_PATH` | `auto` / `./models/bge-m3` | `auto` 或 `1` 时复用共享 BGE-M3；`0` 回退至 256 维哈希特征 |
 | `SESSION_BACKEND` / `POSTGRES_DSN` | `memory` | 支持 `memory` / `redis` / `postgres`（LangGraph `PostgresSaver`） |
 | `COST_ROUTING_ENABLED` / `CHEAP_MODEL` / `STRONG_MODEL` | `false` / `qwen-turbo` / `qwen-max` | 开启后按阶段做两级成本路由 |
+| `JUDGMENT_ENABLED` / `JUDGMENT_API_URL` / `JUDGMENT_MODEL` | `false` / `""` / `winnow-12b` | 独立判断层远端 System One（Jev）开关；默认 `false` 仅走本地共享 BGE-M3 零外传判别 |
+| `INTENT_CONFIDENCE_THRESHOLD` / `DEFERRAL_CONFIDENCE_THRESHOLD` | `0.60` / `0.45` | 意图判断层硬闸门阈值（低于阈值回退 `uncertain`）与校准后延迟拒答置信度阈值 |
+| `INTERACTIVE_MAX_RETRIES` / `INTERACTIVE_BASE_DELAY` / `INTERACTIVE_MAX_DELAY` | `2` / `0.3` / `3.0` | 交互式路径短退避重试参数（仅重试 `429/502/503/504/529` 与网络瞬态异常） |
 | `DEFERRAL_MIN_DIMENSIONS` | `3` | 证据覆盖低于该阈值且低置信度时触发结构化拒答 |
 | `MEMORY_REQUIRE_HUMAN_APPROVAL` / `MEMORY_TOMBSTONE_RETENTION_DAYS` | `true` / `30` | 开启后长期记忆写入需先入候选池 `C` 经人工审批进入 `M`；Tombstone 软删保留 30 天 |
 | `SHADOW_MODE` | `false` | 设为 `true` 时主路径返回 `stable`，旁路异步跑 `canary` 写 `shadow_runs.jsonl` |
@@ -209,16 +219,16 @@ docker compose up -d --build
 ## 项目结构
 
 ```text
-qa-sysyywe/
-├── agent/                  # ReAct 编排、意图路由、版本注册表、A2A 预留接口与 4 个领域 Skills
+FinDraft-AI/
+├── agent/                  # ReAct 编排、三级意图路由、版本注册表、A2A 预留接口与 4 个领域 Skills
 ├── rag/                    # BGE-M3 混合检索（含排序前 ACL）、LLM 实体抽图、图谱多跳与结构化索引
 ├── memory/                 # M/C/P/T/A 记忆状态机、安全转义 sanitize、PostgresSaver 与匿名双盲复核队列
 ├── tools/                  # Tavily 并发检索、trafilatura 异步流式抓取与 TF-IDF 重排
-├── utils/                  # 共享 BGE-M3 单例、三层护栏、独立证据校验、PAVA 校准、Trace 与 AuditChain
+├── utils/                  # 独立判断层(judgment)、共享 BGE-M3 单例、前置短路与三段级联护栏、状态码智能重试、证据校验、PAVA 校准与 AuditChain
 ├── evals/                  # 8 套评测（含 120 条跨季 FinanceBench、记忆不变式、Promptfoo 红队与门禁）
 ├── frontend/               # Next.js 16 + React 19 工作台（MetaBar、EvidenceDrawer、BlindReviewModal）
 ├── scripts/                # 真实财报 PDF 双轨入库、跨季基准生成、灰度对比、版本回滚与并发压测
-├── tests/                  # 单元测试与端到端集成测试
+├── tests/                  # 单元测试与端到端集成测试（含 P0 判断层与 P1 韧性/护栏专项测试）
 ├── k8s/ & monitoring/      # Kubernetes 部署清单（PVC/HPA/Ingress/Redis）与 Prometheus/Grafana
 ├── server.py               # FastAPI SSE 服务入口
 ├── docker-compose.yml      # 本地全栈编排
