@@ -231,6 +231,17 @@ class AgentConfig(BaseSettings):
     memory_require_human_approval: bool = Field(default=True)
     memory_index_max_bytes: int = Field(default=25600, ge=512)
     memory_tombstone_retention_days: int = Field(default=30, ge=1)
+    # ★ P0/P1 判断层与交互级重试策略配置
+    judgment_enabled: bool = Field(default=False)
+    judgment_api_url: str = Field(default="")
+    judgment_api_key: str = Field(default="")
+    judgment_model: str = Field(default="winnow-12b")
+    judgment_timeout: float = Field(default=5.0, gt=0.0)
+    intent_confidence_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
+    deferral_confidence_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
+    interactive_max_retries: int = Field(default=2, ge=0, le=5)
+    interactive_base_delay: float = Field(default=0.3, gt=0.0)
+    interactive_max_delay: float = Field(default=3.0, gt=0.0)
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

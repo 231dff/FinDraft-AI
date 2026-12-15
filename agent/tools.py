@@ -12,6 +12,7 @@ import time  # ★ 新增：用于计算耗时
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path  # ★ Day 1: Skill 目录扫描
+from typing import Optional
 
 from langchain_core.tools import tool
 from tools.registry import search_and_filter_pipeline
@@ -94,15 +95,22 @@ def init_status_bar(
     evidence_coverage: str = "0/5 required dimensions",
     reviewer_role: str = "analyst",
     intent: str = "general",  # ★ Day 3
+    intent_source: str = "",
+    intent_confidence: Optional[float] = None,
 ) -> None:
-    _status_bar.set({
+    payload = {
         "analysis_stage": analysis_stage,
         "report_period": report_period,
         "tool_budget_remaining": tool_budget_remaining,
         "evidence_coverage": evidence_coverage,
         "reviewer_role": reviewer_role,
         "intent": intent,  # ★ Day 3
-    })
+    }
+    if intent_source:
+        payload["intent_source"] = intent_source
+    if intent_confidence is not None:
+        payload["intent_confidence"] = intent_confidence
+    _status_bar.set(payload)
 
 
 def get_status_bar() -> dict:

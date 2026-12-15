@@ -81,7 +81,11 @@ class BlindReviewQueue:
 
             blind_id = f"BLIND-{uuid.uuid4().hex[:8].upper()}"
             conf_tier = str(trace_dict.get("confidence_level") or "medium").lower()
-            raw_prob = _CONF_MAP.get(conf_tier, 0.65)
+            raw_score = trace_dict.get("confidence_score")
+            if isinstance(raw_score, (int, float)) and 0.0 <= float(raw_score) <= 1.0:
+                raw_prob = float(raw_score)
+            else:
+                raw_prob = _CONF_MAP.get(conf_tier, 0.65)
             record = {
                 "blind_id": blind_id,
                 "run_id": run_id,

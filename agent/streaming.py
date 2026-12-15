@@ -35,7 +35,7 @@ from utils.evidence_validator import (
     validate_draft,
 )
 from utils.guardrails import check_input_guardrails, check_tool_abuse_input
-from utils.semantic_guard import check_semantic_input_guard
+from utils.semantic_guard import check_preflight_gate, check_semantic_input_guard
 from utils.helpers import count_tokens, generate_session_id
 from utils.llm_factory import build_llm
 from utils.trace import RunTrace, get_trace_store, new_run_id
@@ -205,6 +205,71 @@ async def run_stream_sse(
                     "is_fallback": True,
                     "red_line_triggered": True,
                     "deferred": True,
+                    "run_id": run_id,
+                },
+            )
+            saved_to_history = True
+            return
+
+        preflight = check_preflight_gate(user_query)
+        if preflight.action == "short_circuit":
+            reply = _safe_str(preflight.response_text)
+            try:
+                pf_trace = RunTrace(
+                    run_id=run_id,
+                    session_id=session_id,
+                    user_id=user_id or "",
+                    query=_safe_str(user_query),
+                    intent="general",
+                    skill_version=agent_cfg.skill_version,
+                    prompt_version=agent_cfg.prompt_version,
+                    model=model_override or "",
+                    stage_sequence=["preflight_short_circuit"],
+                    warnings=[preflight.reason] if preflight.reason else [],
+                    red_line_triggered=False,
+                    traceability_rate=1.0,
+                    confidence_level="high",
+                    confidence_score=preflight.confidence,
+                    calibrated_confidence=preflight.confidence,
+                    deferred=False,
+                    latency_ms=0.0,
+                    tokens_used=count_tokens(reply),
+                )
+                get_trace_store().save(pf_trace)
+                get_audit_chain().append_step(
+                    trace_id=run_id,
+                    step_type="preflight_short_circuit",
+                    input_text=_safe_str(user_query),
+                    output_text=reply,
+                    metadata={"session_id": session_id, "category": preflight.category},
+                )
+            except Exception as exc:
+                print(f"[Trace/Audit] preflight 保存失败: {exc}", file=sys.stderr, flush=True)
+            yield _sse_event(
+                "meta_update",
+                {
+                    "run_id": run_id,
+                    "analysis_stage": "preflight_short_circuit",
+                    "evidence_coverage": "0/5 required dimensions",
+                    "tool_budget_remaining": 10,
+                    "red_line_triggered": False,
+                    "confidence_level": "high",
+                    "warnings": [preflight.reason] if preflight.reason else [],
+                    "evidence_items": [],
+                },
+            )
+            yield _sse_event("token", {"text": reply})
+            yield _sse_event("sources", {"sources": []})
+            yield _sse_event(
+                "done",
+                {
+                    "confidence": preflight.confidence,
+                    "confidence_level": "high",
+                    "latency_ms": 0.0,
+                    "tokens_used": count_tokens(reply),
+                    "is_fallback": False,
+                    "red_line_triggered": False,
+                    "deferred": False,
                     "run_id": run_id,
                 },
             )
@@ -473,6 +538,8 @@ async def run_stream_sse(
         sb = get_status_bar()
         ev_pool = get_evidence_pool()
         intent = sb.get("intent", "general")
+        intent_source = sb.get("intent_source", "")
+        intent_confidence = sb.get("intent_confidence")
         advance_stage("cross_check")
         cov_str = sb.get("evidence_coverage", "0/5")
         try:
@@ -487,6 +554,7 @@ async def run_stream_sse(
             intent=intent,
             evidence_coverage_count=cov_count,
             deferral_min_dimensions=agent_cfg.deferral_min_dimensions,
+            deferral_confidence_threshold=agent_cfg.deferral_confidence_threshold,
         )
         final_stage = "deferred" if validation.deferred else "completed"
         advance_stage(final_stage)
@@ -520,6 +588,11 @@ async def run_stream_sse(
                 deferred=validation.deferred,
                 latency_ms=elapsed_ms,
                 tokens_used=tokens_used,
+                intent_source=intent_source,
+                intent_confidence=intent_confidence,
+                confidence_score=validation.confidence_score,
+                calibrated_confidence=validation.calibrated_confidence,
+                claim_verifications=validation.claim_verifications,
             )
             get_trace_store().save(trace_obj)
             if intent != "general" or ev_pool:
@@ -533,8 +606,12 @@ async def run_stream_sse(
                 metadata={
                     "session_id": session_id,
                     "intent": intent,
+                    "intent_source": intent_source,
+                    "intent_confidence": intent_confidence,
                     "red_line_triggered": validation.red_line_triggered,
                     "traceability_rate": validation.traceability_rate,
+                    "confidence_score": validation.confidence_score,
+                    "calibrated_confidence": validation.calibrated_confidence,
                     "deferred": validation.deferred,
                 },
             )
@@ -545,7 +622,7 @@ async def run_stream_sse(
             query=_safe_str(user_query),
             answer=answer_text,
             sources=sources,
-            confidence=0.85 if sources else 0.7,
+            confidence=validation.calibrated_confidence,
             is_fallback=is_fallback_mode,
             tokens_used=tokens_used,
             latency_ms=elapsed_ms,

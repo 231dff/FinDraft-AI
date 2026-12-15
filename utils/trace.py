@@ -44,6 +44,11 @@ class RunTrace:
     tokens_used: int = 0
     created_at: float = field(default_factory=time.time)
     review_decision: Optional[dict] = None
+    intent_source: str = ""
+    intent_confidence: Optional[float] = None
+    confidence_score: Optional[float] = None
+    calibrated_confidence: Optional[float] = None
+    claim_verifications: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)

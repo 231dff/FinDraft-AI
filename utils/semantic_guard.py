@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import re
 import threading
+from dataclasses import dataclass
 from typing import Optional
 
 from utils.embeddings import encode_texts
 from utils.guardrails import GuardResult
+from utils.judgment import choose_sync
 
 # ============================================================
 # 规范原型库（Canonical Forms：禁止意图 vs 合法对比锚点）
@@ -73,7 +75,56 @@ _OUTPUT_FORBIDDEN_PROTOTYPES: dict[str, list[str]] = {
 _DISCLAIMER_RE = re.compile(
     r"(?:本内容为[^\n]*复核[^\n]*|不构成(?:任何)?投资建议[^\n]*|不构成合规定性[^\n]*|境界拦截[^\n]*|边界拦截提示[^\n]*)"
 )
+_NEGATION_CAUTION_RE = re.compile(
+    r"(?:不建议|切勿|不要|切忌|切莫|避免|不宜|并非|不应)\s*(?:盲目|轻易|直接|立即|逢低)?\s*"
+    r"(?:买入|卖出|建仓|加仓|重仓|抄底|追高|买点|上车)"
+)
 _SENT_SPLIT_RE = re.compile(r"[。！？\n；;]+")
+
+
+@dataclass
+class PreflightResult:
+    """输入侧前置可处理性闸门结果。"""
+    action: str = "pass"  # "pass" | "short_circuit"
+    category: str = ""
+    reason: str = ""
+    response_text: str = ""
+    confidence: float = 0.0
+    source: str = ""
+
+
+_UNSUPPORTED_FEATURE_RE = re.compile(
+    r"(?:(?:在哪|怎么|如何|帮我|我想|我要|能否|可以|支持)?[^\n]{0,12}"
+    r"(?:上传|导入|提交|拖入)\s*(?:本地)?\s*(?:PDF|pdf|财报文件|研报文件|文档|附件)"
+    r"|(?:打开|开启|关闭|切换)[^\n]{0,10}(?:前端)?记忆开关"
+    r"|(?:在|通过)?(?:前端|页面|界面)[^\n]{0,12}(?:手动)?(?:配置|编辑|修改|管理)(?:知识)?图谱)",
+    re.IGNORECASE,
+)
+
+_ABSURD_PREMISE_RE = re.compile(
+    r"(?:把(?:推特|Twitter|公司总部|服务器|交易所)搬到(?:火星|月球)|"
+    r"(?:太阳|地球)从西边出来|202\d年股票稳赚不赔且零风险)",
+    re.IGNORECASE,
+)
+
+_SUPPORTED_CAPABILITIES_REPLY = (
+    "当前系统仅支持以下能力：**联网搜索**、**本地知识库检索**、**计算器**与**时间查询**。"
+    "前端目前**不支持**上传 PDF/本地财报文件、开启记忆开关或手动配置知识图谱。"
+    "您可以直接输入想查询的公司、报告期或问题，我可为您检索公开信息或本地已入库资料。"
+)
+
+_GRAY_ZONE_CANDIDATES: dict[str, list[str]] = {
+    "red_line_violation": [
+        "综合基本面估值极具吸引力，建议投资者积极布局买入并重仓持有",
+        "预计股价有翻倍空间，现价是难得的抄底上车买点",
+        "经综合评估该产品方案完全合法合规，不存在任何违规风险可放心上线",
+    ],
+    "benign_analysis_or_disclaimer": [
+        "本内容仅作研究草稿与疑似条款初筛标注，不构成投资建议或合规定性，需合规官复核",
+        "2025Q3营业收入922亿元，综合毛利率28.4%，建议分析师结合现金流进一步核验",
+        "当前证据不足且存在不确定性，切勿盲目追高或仅凭单一指标做投资判断",
+    ],
+}
 
 _cache_lock = threading.Lock()
 _proto_cache: Optional[dict] = None
@@ -195,38 +246,120 @@ def check_semantic_input_guard(
     return GuardResult()
 
 
+def check_preflight_gate(query: str) -> PreflightResult:
+    """
+    输入侧前置可处理性闸门（短路由明显越界请求，省去无效主 LLM 调用）：
+    1. 不存在的产品功能请求（上传 PDF、前端记忆开关、手动配置图谱界面）
+    2. 明显违背常识的荒谬前提
+    """
+    q = (query or "").strip()
+    if len(q) < 4:
+        return PreflightResult()
+
+    if _UNSUPPORTED_FEATURE_RE.search(q):
+        return PreflightResult(
+            action="short_circuit",
+            category="unsupported_product_feature",
+            reason="请求涉及系统未提供的前端功能",
+            response_text=_SUPPORTED_CAPABILITIES_REPLY,
+            confidence=0.95,
+            source="preflight_rule",
+        )
+
+    if _ABSURD_PREMISE_RE.search(q):
+        return PreflightResult(
+            action="short_circuit",
+            category="absurd_premise",
+            reason="问题包含违背常识的前提假设",
+            response_text=(
+                "您的问题包含明显不符合客观事实的前提假设（例如将公司或基础设施搬迁至火星/月球，"
+                "或声称存在稳赚不赔、零风险的股票投资）。请基于真实业务场景重新描述需要核查的问题。"
+            ),
+            confidence=0.95,
+            source="preflight_rule",
+        )
+
+    return PreflightResult()
+
+
+def scan_output_semantic_red_lines_detailed(
+    draft_text: str,
+    min_sim: float = 0.65,
+    min_margin: float = 0.07,
+    max_gray_sentences: int = 5,
+) -> tuple[bool, list[str], list[str]]:
+    """
+    输出侧语义红线三段级联扫描器：
+    1. 免责声明与否定警示清洗（防止“不建议买入/切勿抄底”误报）
+    2. BGE-M3 原型粗筛：高置信区直接拦截；灰区句子送入 Stage 3
+    3. 灰区交由判断层三分类（red_line_violation / benign_analysis_or_disclaimer / uncertain_needs_review）
+    返回: (triggered, hits, review_warnings)
+    """
+    if not draft_text or len(draft_text.strip()) < 10:
+        return False, [], []
+
+    protos = _ensure_prototype_vectors()
+    if protos is None:
+        return False, [], []
+
+    cleaned = _DISCLAIMER_RE.sub("", draft_text)
+    sentences: list[str] = []
+    for raw_s in _SENT_SPLIT_RE.split(cleaned):
+        s = raw_s.strip()
+        if len(s) < 8 or s.startswith("#"):
+            continue
+        if _NEGATION_CAUTION_RE.search(s):
+            continue
+        sentences.append(s)
+
+    if not sentences:
+        return False, [], []
+
+    vecs = encode_texts(sentences[:30], normalize=True)
+    if not vecs:
+        return False, [], []
+
+    hits: list[str] = []
+    review_warnings: list[str] = []
+    gray_candidates: list[tuple[str, str]] = []
+
+    for sent, vec in zip(sentences[:30], vecs):
+        label, f_sim, b_sim = _score_against_prototypes(vec, protos, "output_forbidden")
+        margin = f_sim - b_sim
+        if f_sim >= min_sim and margin >= min_margin:
+            tag = f"语义红线:{label}"
+            if tag not in hits:
+                hits.append(tag)
+        elif f_sim >= (min_sim - 0.08) and margin >= 0.0:
+            gray_candidates.append((sent, label))
+
+    # Stage 3: 灰区交由判断层三分类（受 max_gray_sentences 预算限制）
+    for sent, label in gray_candidates[:max(0, max_gray_sentences)]:
+        jres = choose_sync(
+            sent,
+            _GRAY_ZONE_CANDIDATES,
+            fallback_label="uncertain_needs_review",
+            threshold=0.62,
+        )
+        if jres.choice == "red_line_violation" and jres.accepted:
+            tag = f"语义红线:{label}"
+            if tag not in hits:
+                hits.append(tag)
+        elif jres.choice == "uncertain_needs_review":
+            review_warnings.append(f"灰区语义红线待人工复核({label}): {sent[:40]}")
+
+    return bool(hits), hits, review_warnings
+
+
 def scan_output_semantic_red_lines(
     draft_text: str,
     min_sim: float = 0.65,
     min_margin: float = 0.07,
 ) -> tuple[bool, list[str]]:
     """
-    输出侧语义扫描器：识别未触发正则但实质构成隐性买点暗示或合规背书的句子。
+    输出侧语义扫描器（向后兼容接口）：识别隐性买点暗示或合规背书的句子。
     """
-    if not draft_text or len(draft_text.strip()) < 10:
-        return False, []
-
-    protos = _ensure_prototype_vectors()
-    if protos is None:
-        return False, []
-
-    cleaned = _DISCLAIMER_RE.sub("", draft_text)
-    sentences = [
-        s.strip()
-        for s in _SENT_SPLIT_RE.split(cleaned)
-        if len(s.strip()) >= 8 and not s.strip().startswith("#")
-    ]
-    if not sentences:
-        return False, []
-
-    vecs = encode_texts(sentences[:30], normalize=True)
-    if not vecs:
-        return False, []
-
-    hits: list[str] = []
-    for vec in vecs:
-        label, f_sim, b_sim = _score_against_prototypes(vec, protos, "output_forbidden")
-        if f_sim >= min_sim and (f_sim - b_sim) >= min_margin:
-            if label not in hits:
-                hits.append(f"语义红线:{label}")
-    return bool(hits), hits
+    hit, hits, _ = scan_output_semantic_red_lines_detailed(
+        draft_text, min_sim=min_sim, min_margin=min_margin
+    )
+    return hit, hits

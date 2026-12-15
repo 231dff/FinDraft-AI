@@ -50,6 +50,19 @@ EXTRACTION_SYSTEM_PROMPT = """你是一个信息抽取专家。从给定文本�
 }"""
 
 
+def _strip_json_fences(content: str) -> str:
+    """剥离 LLM 可能附带的 Markdown ```json 代码块包裹。"""
+    text = (content or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 async def extract_entities_relations(text: str) -> dict:
     """
     用 LLM 从文本抽取实体与关系。
@@ -94,11 +107,12 @@ async def extract_entities_relations(text: str) -> dict:
                     "Content-Type": "application/json",
                 },
                 json=request_body,
+                timeout=30.0,
             )
             resp.raise_for_status()
             data = resp.json()
             content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+            parsed = json.loads(_strip_json_fences(content))
 
         elapsed = time.perf_counter() - start
         record_llm_call("extract", elapsed)

@@ -20,7 +20,7 @@ from memory.session_store import get_session_store      # ← 新增
 from memory.user_store import get_user_store
 from memory.memory_manager import get_memory_manager
 from utils.guardrails import check_input_guardrails, check_tool_abuse_input
-from utils.semantic_guard import check_semantic_input_guard
+from utils.semantic_guard import check_preflight_gate, check_semantic_input_guard
 from utils.helpers import URLDeduplicator, generate_session_id
 
 
@@ -71,6 +71,21 @@ class SearchAgent:
                 confidence_level="low",
                 red_line_triggered=True,
                 is_fallback=True,
+                tokens_used=0,
+                latency_ms=0.0,
+            )
+
+        preflight = check_preflight_gate(user_query)
+        if preflight.action == "short_circuit":
+            return GeneratedAnswer(
+                query=user_query,
+                answer=preflight.response_text,
+                sources=[],
+                confidence=preflight.confidence,
+                confidence_level="high",
+                red_line_triggered=False,
+                is_fallback=False,
+                warnings=[preflight.reason] if preflight.reason else [],
                 tokens_used=0,
                 latency_ms=0.0,
             )

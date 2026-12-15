@@ -29,6 +29,8 @@ def build_llm(
     api_key: str,
     temperature: float = 0.3,
     streaming: bool = True,
+    max_retries: int = 3,
+    timeout: Optional[float] = None,
 ):
     """
     根据 model 名选择适配器：
@@ -36,6 +38,9 @@ def build_llm(
     - 其他 → ChatOpenAI
     """
     model_lower = (model or "").lower()
+    extra_kwargs: dict = {}
+    if timeout is not None:
+        extra_kwargs["timeout"] = timeout
 
     if "reasoner" in model_lower and _HAS_CHAT_DEEPSEEK:
         try:
@@ -45,7 +50,8 @@ def build_llm(
                 api_key=api_key,
                 temperature=temperature,
                 streaming=streaming,
-                max_retries=3,
+                max_retries=max_retries,
+                **extra_kwargs,
             )
         except Exception as e:
             print(f"[LLMFactory] ChatDeepSeek 实例化失败，回退 ChatOpenAI: {e}")
@@ -56,5 +62,6 @@ def build_llm(
         api_key=api_key,
         temperature=temperature,
         streaming=streaming,
-        max_retries=3,
+        max_retries=max_retries,
+        **extra_kwargs,
     )

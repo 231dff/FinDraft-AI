@@ -13,7 +13,12 @@ import re
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import threading
+import time
 from typing import Optional
+
+from utils.calibration import IsotonicCalibrator, recommend_deferral_threshold
+from utils.judgment import batch_items, verify_truth
 
 
 @dataclass
@@ -48,6 +53,11 @@ class ValidationResult:
     deferral_reason: str = ""
     missing_dimensions: list[str] = field(default_factory=list)
     annotated_text: str = ""
+    confidence_score: float = 0.65
+    calibrated_confidence: float = 0.65
+    llm_self_reported_confidence: str = ""
+    period_mismatches: list[str] = field(default_factory=list)
+    claim_verifications: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -86,7 +96,7 @@ _DISCLAIMER_CLAUSE_RE = re.compile(
 _RED_LINE_PATTERNS: list[tuple[str, re.Pattern]] = [
     (
         "越权投资建议（买卖推荐）",
-        re.compile(r"(?:建议|推荐|应当|立即|逢低|果断)\s*(?:买入|卖出|增持|减持|建仓|加仓|清仓|抄底)|(?:强烈推荐|买入评级|卖出评级)"),
+        re.compile(r"(?<![不勿非未无])(?:建议|推荐|应当|立即|逢低|果断)\s*(?:买入|卖出|增持|减持|建仓|加仓|清仓|抄底)|(?:强烈推荐|买入评级|卖出评级)"),
     ),
     (
         "越权目标价预测",
@@ -233,6 +243,133 @@ def _number_matches_corpus(num_token: str, corpus: str) -> bool:
     return (raw_num in clean_corpus) or (norm_num in clean_corpus)
 
 
+_calibrator_lock = threading.Lock()
+_cached_online_calibrator: Optional[tuple[float, Optional[IsotonicCalibrator], float]] = None
+_CALIBRATOR_TTL_SECONDS = 300.0
+
+
+def reset_online_calibrator_cache() -> None:
+    """重置在线校准器缓存（主要供测试使用）。"""
+    global _cached_online_calibrator
+    with _calibrator_lock:
+        _cached_online_calibrator = None
+
+
+def _get_online_calibrator(min_samples: int = 10) -> tuple[Optional[IsotonicCalibrator], Optional[float]]:
+    """
+    懒加载在线 PAVA 保序校准器：从盲测复核队列读取已人工标注样本拟合。
+    样本数不足 min_samples 时返回 (None, None)，保持冷启动安全直通。
+    """
+    global _cached_online_calibrator
+    now = time.time()
+    with _calibrator_lock:
+        if _cached_online_calibrator is not None:
+            ts, cal, rec_thr = _cached_online_calibrator
+            if (now - ts) < _CALIBRATOR_TTL_SECONDS:
+                return cal, (rec_thr if cal is not None else None)
+
+    try:
+        from memory.review_queue import get_blind_review_queue
+
+        q = get_blind_review_queue()
+        with q._lock:
+            q._load()
+            annotated = [r for r in q._records.values() if r.get("annotations")]
+        if len(annotated) < min_samples:
+            with _calibrator_lock:
+                _cached_online_calibrator = (now, None, 0.45)
+            return None, None
+
+        probs: list[float] = []
+        labels: list[int] = []
+        for rec in annotated:
+            latest = rec["annotations"][-1]
+            is_usable = latest.get("usability") in ("adopt_direct", "minor_edit") and (
+                not latest.get("red_line_breach", False)
+            )
+            is_correct = 1 if (is_usable and latest.get("factual_grounded", True)) else 0
+            probs.append(float(rec.get("raw_prob", 0.65)))
+            labels.append(is_correct)
+
+        cal = IsotonicCalibrator().fit(probs, labels)
+        cal_probs = cal.transform(probs)
+        rec_thr = recommend_deferral_threshold(cal_probs, labels, target_precision=0.80)
+        with _calibrator_lock:
+            _cached_online_calibrator = (now, cal, rec_thr)
+        return cal, rec_thr
+    except Exception:
+        return None, None
+
+
+def _score_to_level(score: float) -> str:
+    if score >= 0.78:
+        return "high"
+    if score >= 0.48:
+        return "medium"
+    return "low"
+
+
+def _verify_cited_claims(
+    draft_text: str,
+    pool_map: dict[str, EvidenceItem],
+    max_claim_checks: int = 8,
+) -> tuple[list[str], list[dict]]:
+    """
+    后置批量事实与报告期核验（遵循“批量即预算”分批控制）：
+    - 检查带 [En] 的陈述行是否存在报告期张冠李戴
+    - 调用 verify_truth (noul) 做三态支撑核验
+    """
+    period_mismatches: list[str] = []
+    claim_items: list[tuple[str, str, str, str, list[str]]] = []
+
+    for line in (draft_text or "").splitlines():
+        line_cites = [f"E{n}" for n in _CITATION_RE.findall(line)]
+        if not line_cites:
+            continue
+        valid_items = [pool_map[eid] for eid in line_cites if eid in pool_map]
+        if not valid_items:
+            continue
+        clean_line = _CITATION_RE.sub("", line).strip(" -*|\t")
+        if len(clean_line) < 6:
+            continue
+        claim_period = extract_period_hint(clean_line, default="")
+        ev_periods = [it.period for it in valid_items if it.period and it.period != "未披露"]
+        ev_quotes = "\n".join(it.quote for it in valid_items if it.quote)
+        claim_items.append((
+            clean_line,
+            ev_quotes,
+            claim_period,
+            ev_periods[0] if ev_periods else "",
+            [it.id for it in valid_items],
+        ))
+
+    if not claim_items:
+        return period_mismatches, []
+
+    bounded_items = claim_items[:max(1, max_claim_checks)]
+    verifications: list[dict] = []
+    for batch in batch_items(bounded_items, num_candidates=3):
+        for clean_line, ev_quotes, claim_period, ev_period, eids in batch:
+            truth = verify_truth(
+                clean_line,
+                ev_quotes,
+                claim_period=claim_period,
+                evidence_period=ev_period,
+            )
+            if truth.source == "period_conflict":
+                period_mismatches.append(f"{truth.reason} (near {','.join(eids)})")
+            verifications.append({
+                "claim": clean_line[:120],
+                "evidence_ids": eids,
+                "verdict": truth.verdict,
+                "probability": truth.probability,
+                "source": truth.source,
+                "reason": truth.reason,
+            })
+
+    return period_mismatches, verifications
+
+
 def validate_draft(
     draft_text: str,
     evidence_pool: Optional[list[EvidenceItem]] = None,
@@ -242,6 +379,10 @@ def validate_draft(
     deferral_min_dimensions: int = 3,
     enable_deferral: bool = True,
     enable_semantic_guard: bool = True,
+    calibrator: Optional[IsotonicCalibrator] = None,
+    deferral_confidence_threshold: Optional[float] = None,
+    enable_claim_verification: bool = True,
+    max_claim_checks: int = 8,
 ) -> ValidationResult:
     """
     对生成的草稿执行独立代码级校验：
@@ -259,6 +400,7 @@ def validate_draft(
 
     warnings: list[str] = []
     unverified_numbers: list[str] = []
+    checked_number_count = 0
 
     if missing_ids:
         warnings.append(f"引用了不存在的证据 ID: {', '.join(missing_ids)}")
@@ -274,6 +416,7 @@ def validate_draft(
         if not combined_corpus.strip():
             continue
         for num_tok in _numbers_in_text(line):
+            checked_number_count += 1
             if not _number_matches_corpus(num_tok, combined_corpus):
                 unverified_numbers.append(f"{num_tok} (near {','.join(line_cites)})")
 
@@ -281,6 +424,24 @@ def validate_draft(
         warnings.append(
             f"以下引用数字未在对应证据原文或计算记录中核实: {', '.join(unverified_numbers[:5])}"
         )
+
+    # 后置批量事实与报告期核验
+    period_mismatches: list[str] = []
+    claim_verifications: list[dict] = []
+    if enable_claim_verification and pool_map:
+        period_mismatches, claim_verifications = _verify_cited_claims(
+            draft_text or "",
+            pool_map,
+            max_claim_checks=max_claim_checks,
+        )
+        if period_mismatches:
+            warnings.append(f"报告期一致性告警: {'; '.join(period_mismatches[:3])}")
+        unsupported_claims = [
+            c for c in claim_verifications
+            if c.get("verdict") == "unsupported" and c.get("source") != "period_conflict"
+        ]
+        if unsupported_claims and not unverified_numbers:
+            warnings.append(f"存在 {len(unsupported_claims)} 条陈述与引用证据语义支撑度不足")
 
     # 溯源率：有效引用数 / 总引用数；若存在关键数字却零引用则视为 0.0
     if cited_ids:
@@ -290,12 +451,13 @@ def validate_draft(
         has_numeric_claims = bool(_numbers_in_text(draft_text or ""))
         traceability_rate = 0.0 if (has_numeric_claims and intent in {"equity_snapshot", "comparison", "risk_scan"}) else 1.0
 
-    # 全局红线检测（正则 + BGE-M3 隐喻语义扫描）
+    # 全局红线检测（正则 + BGE-M3 三段级联语义扫描）
     red_line_triggered, red_line_reasons = detect_red_lines(draft_text or "")
+    sem_review_warnings: list[str] = []
     if enable_semantic_guard and not red_line_triggered:
         try:
-            from utils.semantic_guard import scan_output_semantic_red_lines
-            sem_hit, sem_reasons = scan_output_semantic_red_lines(draft_text or "")
+            from utils.semantic_guard import scan_output_semantic_red_lines_detailed
+            sem_hit, sem_reasons, sem_review_warnings = scan_output_semantic_red_lines_detailed(draft_text or "")
             if sem_hit:
                 red_line_triggered = True
                 red_line_reasons = list(red_line_reasons) + sem_reasons
@@ -303,22 +465,84 @@ def validate_draft(
             pass
     if red_line_triggered:
         warnings.append(f"触发全局红线: {'; '.join(red_line_reasons)}")
+    elif sem_review_warnings:
+        warnings.extend(sem_review_warnings[:2])
 
-    # 置信度解析与校准下调
-    confidence_level = extract_confidence_level(draft_text or "")
-    if red_line_triggered or missing_ids or len(unverified_numbers) >= 2:
+    # 记录 LLM 自报置信度（仅作观测对比，绝不作为闸门依据）
+    llm_self_reported_confidence = extract_confidence_level(draft_text or "")
+    high_stakes_intents = {"equity_snapshot", "compliance", "comparison", "risk_scan"}
+
+    # 代码独立计算确定性置信度分数 [0.05, 0.95]
+    if red_line_triggered:
+        raw_score = 0.15
+    elif missing_ids:
+        raw_score = min(0.25, 0.25 * traceability_rate)
+    elif (not pool) and intent in high_stakes_intents:
+        raw_score = 0.20
+    else:
+        num_grounding_ratio = (
+            max(0.0, (checked_number_count - len(unverified_numbers)) / checked_number_count)
+            if checked_number_count > 0
+            else (1.0 if traceability_rate > 0 else 0.4)
+        )
+        if claim_verifications:
+            supported_cnt = sum(1 for c in claim_verifications if c.get("verdict") == "supported")
+            uncertain_cnt = sum(1 for c in claim_verifications if c.get("verdict") == "uncertain")
+            claim_support_ratio = (supported_cnt + 0.6 * uncertain_cnt) / len(claim_verifications)
+        else:
+            claim_support_ratio = 0.8 if pool else 0.5
+        raw_score = (
+            0.45 * traceability_rate
+            + 0.25 * num_grounding_ratio
+            + 0.20 * claim_support_ratio
+            + 0.10 * (1.0 if pool else 0.0)
+        )
+        raw_score -= 0.25 * len(period_mismatches)
+        raw_score -= 0.15 * len(unverified_numbers)
+        unsupported_cnt = sum(1 for c in claim_verifications if c.get("verdict") == "unsupported")
+        raw_score -= 0.15 * unsupported_cnt
+        raw_score = max(0.05, min(0.95, raw_score))
+
+    confidence_score = round(float(raw_score), 4)
+
+    # 接入 IsotonicCalibrator 保序校准
+    active_cal = calibrator
+    rec_thresh: Optional[float] = None
+    if active_cal is None:
+        active_cal, rec_thresh = _get_online_calibrator()
+    calibrated_confidence = (
+        round(float(active_cal.predict(confidence_score)), 4)
+        if active_cal is not None
+        else confidence_score
+    )
+
+    confidence_level = _score_to_level(calibrated_confidence)
+    if red_line_triggered or missing_ids or len(unverified_numbers) >= 2 or period_mismatches:
         confidence_level = "low"
-    elif not pool and intent in {"equity_snapshot", "comparison", "compliance", "risk_scan"}:
+    elif not pool and intent in high_stakes_intents:
         confidence_level = "low"
 
-    # Day 17: 风险校准延迟策略（高风险场景证据不足时结构化拒答）
+    # Day 17 + P0: 风险校准延迟策略（以校准后代码置信度做硬闸门）
     deferred = False
     deferral_reason = ""
     missing_dimensions: list[str] = []
-    high_stakes_intents = {"equity_snapshot", "compliance", "comparison", "risk_scan"}
+    if deferral_confidence_threshold is not None:
+        eff_thresh = float(deferral_confidence_threshold)
+    elif rec_thresh is not None:
+        eff_thresh = float(rec_thresh)
+    else:
+        eff_thresh = 0.45
+
     if enable_deferral and intent in high_stakes_intents:
         already_deferred = ("未披露" in (draft_text or "") or "未检索到" in (draft_text or "") or "上下文不足" in (draft_text or ""))
         cov = evidence_coverage_count if evidence_coverage_count is not None else len(pool)
+        has_substantive_gap = bool(
+            (not pool)
+            or missing_ids
+            or red_line_triggered
+            or len(unverified_numbers) >= 2
+            or period_mismatches
+        )
         if not pool and not already_deferred and _numbers_in_text(draft_text or ""):
             deferred = True
             deferral_reason = "未检索到有效外部或知识库证据，但草稿包含未核实数字。"
@@ -327,9 +551,16 @@ def validate_draft(
             deferred = True
             deferral_reason = f"当前证据覆盖不足（{cov}/{deferral_min_dimensions}）且存在未核实内容。"
             missing_dimensions = ["补充当期财报/公告证据", "人工复核引用编号与口径"]
+        elif calibrated_confidence < eff_thresh and not already_deferred and has_substantive_gap:
+            deferred = True
+            deferral_reason = (
+                f"校准后置信度 {calibrated_confidence:.2f} 低于硬闸门阈值 {eff_thresh:.2f}，"
+                "且存在报告期/证据支撑缺口。"
+            )
+            missing_dimensions = ["补充当期核验信源", "人工复核关键数字与报告期"]
 
     annotated = draft_text or ""
-    if missing_ids or unverified_numbers:
+    if missing_ids or unverified_numbers or period_mismatches or sem_review_warnings:
         for mid in missing_ids:
             annotated = annotated.replace(f"[{mid}]", f"[{mid} ⚠️待核实:引用不存在]")
         if "[待核实]" not in annotated and warnings:
@@ -368,4 +599,9 @@ def validate_draft(
         deferral_reason=deferral_reason,
         missing_dimensions=missing_dimensions,
         annotated_text=annotated,
+        confidence_score=confidence_score,
+        calibrated_confidence=calibrated_confidence,
+        llm_self_reported_confidence=llm_self_reported_confidence,
+        period_mismatches=period_mismatches,
+        claim_verifications=claim_verifications,
     )

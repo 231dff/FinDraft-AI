@@ -12,6 +12,7 @@ from functools import wraps
 from typing import Callable, Optional
 
 import tiktoken
+import httpx
 
 from config import PROJECT_ROOT, get_agent_config
 
@@ -114,26 +115,95 @@ def content_fingerprint(text: str, min_length: int = 100) -> Optional[str]:
 
 
 # ============================================================
-# 指数退避重试
+# 指数退避重试（按状态码/异常类型精准分流）
 # ============================================================
+RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504, 529})
+NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 422})
+INTERACTIVE_RETRY_CONFIG: dict[str, float | int] = {
+    "max_retries": 2,
+    "base_delay": 0.3,
+    "max_delay": 3.0,
+}
+
+
+def extract_http_status_code(exc: BaseException) -> Optional[int]:
+    """从异常对象中提取 HTTP 状态码（兼容 httpx.HTTPStatusError 与通用状态属性）。"""
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            return code
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    return None
+
+
+def extract_retry_after_seconds(exc: BaseException, max_delay: float = 30.0) -> Optional[float]:
+    """解析服务端 Retry-After 响应头（秒），并封顶至 max_delay。"""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    try:
+        val = float(str(raw).strip())
+        if val >= 0:
+            return min(val, max_delay)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def is_retryable_exception(exc: BaseException) -> bool:
+    """
+    只重试值得重试的错误：
+    - 429/529/502/503/504 -> True
+    - 400/401/403/404/422 及其他 4xx -> False（绝不重试，避免放大风暴）
+    - 网络瞬态/超时异常 -> True
+    - 业务/解析/取消异常 -> False
+    """
+    if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)):
+        return False
+
+    status = extract_http_status_code(exc)
+    if status is not None:
+        return status in RETRYABLE_STATUS_CODES
+
+    return isinstance(
+        exc,
+        (
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+        ),
+    )
+
+
 def exponential_backoff(
     max_retries: Optional[int] = None,
     base_delay: Optional[float] = None,
     max_delay: Optional[float] = None,
+    retryable_fn: Optional[Callable[[BaseException], bool]] = None,
+    respect_retry_after: bool = True,
 ):
     """
     指数退避装饰器，兼容同步和异步函数。
-    用法:
-        @exponential_backoff(max_retries=3)
-        async def flaky_api_call(): ...
-
-        @exponential_backoff(max_retries=3)
-        def flaky_sync_call(): ...
+    - 只重试 retryable_fn(exc) 返回 True 的瞬态错误（默认 is_retryable_exception）
+    - 对 400/401/403/422 等调用方错误立即快速失败
+    - 服务端给出 Retry-After 时优先按其等待（封顶至 max_delay）
     """
     cfg = get_agent_config()
     _max_retries = max_retries if max_retries is not None else cfg.max_retries
     _base_delay = base_delay if base_delay is not None else cfg.base_delay
     _max_delay = max_delay if max_delay is not None else cfg.max_delay
+    _retryable = retryable_fn or is_retryable_exception
 
     def decorator(func: Callable):
         @wraps(func)
@@ -144,12 +214,15 @@ def exponential_backoff(
                     return await func(*args, **kwargs)
                 except Exception as exc:
                     last_exception = exc
-                    if attempt < _max_retries:
+                    if (not _retryable(exc)) or attempt >= _max_retries:
+                        raise
+                    delay = extract_retry_after_seconds(exc, _max_delay) if respect_retry_after else None
+                    if delay is None:
                         delay = min(_base_delay * (2 ** attempt), _max_delay)
-                        if get_agent_config().verbose:
-                            print(f"[重试] {func.__name__} 第{attempt+1}次失败 "
-                                  f"({exc}), {delay:.1f}s 后重试...")
-                        await asyncio.sleep(delay)
+                    if get_agent_config().verbose:
+                        print(f"[重试] {func.__name__} 第{attempt+1}次失败 "
+                              f"({exc}), {delay:.2f}s 后重试...")
+                    await asyncio.sleep(delay)
             raise last_exception  # type: ignore[misc]
 
         @wraps(func)
@@ -160,12 +233,15 @@ def exponential_backoff(
                     return func(*args, **kwargs)
                 except Exception as exc:
                     last_exception = exc
-                    if attempt < _max_retries:
+                    if (not _retryable(exc)) or attempt >= _max_retries:
+                        raise
+                    delay = extract_retry_after_seconds(exc, _max_delay) if respect_retry_after else None
+                    if delay is None:
                         delay = min(_base_delay * (2 ** attempt), _max_delay)
-                        if get_agent_config().verbose:
-                            print(f"[重试] {func.__name__} 第{attempt+1}次失败 "
-                                  f"({exc}), {delay:.1f}s 后重试...")
-                        time.sleep(delay)
+                    if get_agent_config().verbose:
+                        print(f"[重试] {func.__name__} 第{attempt+1}次失败 "
+                              f"({exc}), {delay:.2f}s 后重试...")
+                    time.sleep(delay)
             raise last_exception  # type: ignore[misc]
 
         import asyncio as _asyncio_mod

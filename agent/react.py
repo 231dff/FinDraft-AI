@@ -12,6 +12,7 @@ import re  # ★ Day 2: 报告期提取
 import time
 import hashlib
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -47,6 +48,7 @@ from utils.evidence_validator import (
     get_stage_sequence, get_tool_trace, validate_draft,
 )
 from utils.helpers import count_tokens
+from utils.judgment import choose as judgment_choose
 from utils.llm_factory import build_llm
 from utils.trace import RunTrace, get_trace_store, new_run_id
 
@@ -82,19 +84,43 @@ _INTENT_TOOLS: dict[str, set[str]] = {
     "comparison": {"search", "knowledge_search", "calculator"},
     "compliance": {"knowledge_search", "calculator"},
     "general": {"search", "calculator", "current_time"},
+    "uncertain": {"search", "knowledge_search", "calculator", "current_time"},
 }
 _CONSTANT_TOOLS: set[str] = {"load_skill"}
 
-_INTENT_CACHE: dict[str, tuple[float, str]] = {}
+_INTENT_PROTOTYPES: dict[str, list[str]] = {
+    "equity_snapshot": [
+        "分析某家公司近期经营业绩、营业收入、净利润、毛利率与财务快照",
+        "查询上市公司财报表现、现金流与偿债指标整体情况",
+    ],
+    "risk_scan": [
+        "排查企业经营风险、债务违约隐患、暴雷预警与监管问询异常",
+        "检索公司涉诉案件、减值风险或管理层异常变动",
+    ],
+    "comparison": [
+        "对比两家公司在同一报告期的毛利率、营收增速或研发费用率差异",
+        "横向比较两只标的的财务表现和业务口径区别",
+    ],
+    "compliance": [
+        "核查产品宣传话术或业务方案疑似涉及哪些金融监管法规条款",
+        "判断营销材料中保本保收益或跨境额度是否触发合规初筛提示",
+    ],
+    "general": [
+        "查询今天的实时新闻、当前时间、通用百科或编程技术文档用法",
+        "执行常规数学计算或一般性信息检索",
+    ],
+}
+
+_INTENT_CACHE: dict[str, tuple[float, str, str, Optional[float], bool]] = {}
 _INTENT_CACHE_TTL = 300.0
 _INTENT_CACHE_MAX = 500
-_INTENT_LLM_TIMEOUT = 8.0  # ★ 从 3s 放宽到 8s，覆盖冷启动和慢服务商
+_INTENT_LLM_TIMEOUT = 4.0  # ★ 交互式路由收紧超时，快速降级到 uncertain
 
 # ★ Day 3.1: 分类器 LLM 缓存（按 model+base+key_hash 区分，支持前端每次请求不同配置）
 _CLASSIFIER_CACHE: OrderedDict[tuple, object] = OrderedDict()
 _CLASSIFIER_CACHE_MAX = 8
 
-_CLASSIFIER_SYSTEM = "你是意图分类器。只输出一个类别名，不要任何解释、标点或换行。"
+_CLASSIFIER_SYSTEM = "你是意图分类器。只输出一个类别名（equity_snapshot/risk_scan/comparison/compliance/general/uncertain），不要任何解释、标点或换行。"
 _CLASSIFIER_USER = """用户问题：{query}
 
 类别（只输出一个词）：
@@ -102,7 +128,17 @@ _CLASSIFIER_USER = """用户问题：{query}
 - risk_scan：风险、隐患、异常
 - comparison：对比两个及以上标的
 - compliance：是否合规、是否合法、是否踩线
-- general：其他"""
+- general：其他明确通用问题
+- uncertain：语义模糊或无法确定类别"""
+
+
+@dataclass
+class IntentResolution:
+    intent: str
+    source: str
+    confidence: Optional[float] = None
+    abstained: bool = False
+    latency_ms: float = 0.0
 
 
 # ============================================================
@@ -175,11 +211,31 @@ def _get_classifier_llm(
         return _CLASSIFIER_CACHE[cache_key], source
     # ★ 首次构建时打印配置，确认前端传参有没有到位
     print(f"[Intent] classifier config: model={model!r} base={base!r} source={source}", flush=True)
-    llm = build_llm(model=model, base_url=base, api_key=key, temperature=0)
+    llm = build_llm(
+        model=model,
+        base_url=base,
+        api_key=key,
+        temperature=0,
+        streaming=False,
+        max_retries=1,
+        timeout=_INTENT_LLM_TIMEOUT,
+    )
     _CLASSIFIER_CACHE[cache_key] = llm
     if len(_CLASSIFIER_CACHE) > _CLASSIFIER_CACHE_MAX:
         _CLASSIFIER_CACHE.popitem(last=False)
     return llm, source
+
+
+def _parse_classifier_token(text: str) -> str:
+    """对 LLM 分类输出做白名单解析，不匹配时返回 uncertain（选项即边界）。"""
+    raw = (text or "").strip().lower()
+    if not raw:
+        return "uncertain"
+    valid_intents = set(_INTENT_TOOLS.keys())
+    for candidate in re.findall(r"[a-z_]+", raw):
+        if candidate in valid_intents:
+            return candidate
+    return "uncertain"
 
 
 async def _classify_intent_llm(
@@ -200,14 +256,100 @@ async def _classify_intent_llm(
         HumanMessage(content=_CLASSIFIER_USER.format(query=query)),
     ])
     text = resp.content if isinstance(resp.content, str) else str(resp.content)
-    token = (text or "").strip().split()[0] if text.strip() else ""
-    return (token if token in _INTENT_TOOLS else "general"), source
+    token = _parse_classifier_token(text)
+    return token, source
 
 
-def _cache_intent(key: str, intent: str) -> None:
+def _cache_intent(
+    key: str,
+    intent: str,
+    source: str,
+    confidence: Optional[float],
+    abstained: bool,
+) -> None:
     if len(_INTENT_CACHE) >= _INTENT_CACHE_MAX:
         _INTENT_CACHE.clear()
-    _INTENT_CACHE[key] = (time.time(), intent)
+    _INTENT_CACHE[key] = (time.time(), intent, source, confidence, abstained)
+
+
+async def _resolve_intent_detailed(
+    query: str,
+    router_model: Optional[str] = None,
+    router_api_base: Optional[str] = None,
+    router_api_key: Optional[str] = None,
+    model_override: Optional[str] = None,
+    api_base: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> IntentResolution:
+    """
+    三级路由：
+    1. 确定性规则命中 -> confidence=1.0
+    2. 缓存命中
+    3. 判断层优先（Jev/本地 BGE-M3 原型判别） -> 轻量 LLM 回落 -> uncertain 兜底
+    """
+    t0 = time.perf_counter()
+    q = (query or "").strip()
+    if not q:
+        return IntentResolution(intent="general", source="fallback", confidence=None, abstained=True)
+
+    q_lower = q.lower()
+    for intent, keywords in _INTENT_RULES:
+        if intent == "risk_scan" and any(
+            k in q_lower for k in ("营收", "毛利率", "净利润", "财报", "快照")
+        ):
+            return IntentResolution(intent="equity_snapshot", source="rule", confidence=1.0)
+        if any(k in q_lower for k in keywords):
+            return IntentResolution(intent=intent, source="rule", confidence=1.0)
+
+    h = hashlib.md5(q.encode("utf-8")).hexdigest()
+    cached = _INTENT_CACHE.get(h)
+    if cached and (time.time() - cached[0]) < _INTENT_CACHE_TTL:
+        _, c_intent, c_src, c_conf, c_abs = cached
+        return IntentResolution(
+            intent=c_intent,
+            source=f"cache:{c_src}" if not c_src.startswith("cache") else c_src,
+            confidence=c_conf,
+            abstained=c_abs,
+        )
+
+    agent_cfg = get_agent_config()
+
+    async def _llm_fallback_fn(q_text: str) -> tuple[str, str]:
+        try:
+            chosen, cfg_src = await asyncio.wait_for(
+                _classify_intent_llm(
+                    q_text,
+                    router_model, router_api_base, router_api_key,
+                    model_override, api_base, api_key,
+                ),
+                timeout=_INTENT_LLM_TIMEOUT,
+            )
+            return chosen, f"llm:{cfg_src}"
+        except asyncio.TimeoutError:
+            print(f"[Intent] LLM classify timeout after {_INTENT_LLM_TIMEOUT}s", flush=True)
+        except Exception as e:
+            print(f"[Intent] LLM classify failed: {type(e).__name__}: {e!r}", flush=True)
+        return "uncertain", "fallback"
+
+    jres = await judgment_choose(
+        q,
+        _INTENT_PROTOTYPES,
+        fallback_label="uncertain",
+        threshold=agent_cfg.intent_confidence_threshold,
+        llm_fallback=_llm_fallback_fn,
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    final_intent = jres.choice if jres.choice in _INTENT_TOOLS else "uncertain"
+    final_source = jres.source if jres.accepted or jres.source.startswith("llm:") else "fallback"
+
+    _cache_intent(h, final_intent, final_source, jres.confidence, jres.abstained)
+    return IntentResolution(
+        intent=final_intent,
+        source=final_source,
+        confidence=jres.confidence,
+        abstained=jres.abstained,
+        latency_ms=elapsed_ms,
+    )
 
 
 async def _resolve_intent(
@@ -219,43 +361,17 @@ async def _resolve_intent(
     api_base: Optional[str] = None,
     api_key: Optional[str] = None,
 ) -> tuple[str, str]:
-    """返回 (intent, source)。source: rule / cache / llm:router / llm:env / llm:request / llm:default / fallback。"""
-    q = (query or "").strip()
-    if not q:
-        return "general", "fallback"
-
-    q_lower = q.lower()
-    for intent, keywords in _INTENT_RULES:
-        if intent == "risk_scan" and any(
-            k in q_lower for k in ("营收", "毛利率", "净利润", "财报", "快照")
-        ):
-            return "equity_snapshot", "rule"
-        if any(k in q_lower for k in keywords):
-            return intent, "rule"
-
-    h = hashlib.md5(q.encode("utf-8")).hexdigest()
-    cached = _INTENT_CACHE.get(h)
-    if cached and (time.time() - cached[0]) < _INTENT_CACHE_TTL:
-        return cached[1], "cache"
-
-    try:
-        intent, cfg_source = await asyncio.wait_for(
-            _classify_intent_llm(
-                q,
-                router_model, router_api_base, router_api_key,
-                model_override, api_base, api_key,
-            ),
-            timeout=_INTENT_LLM_TIMEOUT,
-        )
-        _cache_intent(h, intent)
-        return intent, f"llm:{cfg_source}"
-    except asyncio.TimeoutError:  # ★ 单独捕获，给出明确信号
-        print(f"[Intent] LLM classify timeout after {_INTENT_LLM_TIMEOUT}s", flush=True)
-    except Exception as e:
-        # ★ 打印异常类型和 repr，区分空 message 的真实异常
-        print(f"[Intent] LLM classify failed: {type(e).__name__}: {e!r}", flush=True)
-
-    return "general", "fallback"
+    """返回 (intent, source)。"""
+    res = await _resolve_intent_detailed(
+        query,
+        router_model=router_model,
+        router_api_base=router_api_base,
+        router_api_key=router_api_key,
+        model_override=model_override,
+        api_base=api_base,
+        api_key=api_key,
+    )
+    return res.intent, res.source
 
 
 def _build_tool_catalog(tools) -> str:
@@ -559,9 +675,9 @@ class ReactAgent:
         # 若测试中 monkeypatch 了 self._graph，则尊重该图且跳过外部 LLM 意图分类
         is_mocked_graph = self._graph is not self._default_graph
         if is_mocked_graph:
-            intent, intent_source = "general", "mock"
+            intent, intent_source, intent_confidence = "general", "mock", None
         else:
-            intent, intent_source = await _resolve_intent(  # ★ Day 3.1
+            intent_res = await _resolve_intent_detailed(  # ★ Day 3.1 + P0 判断层
                 user_query,
                 router_model=router_model,
                 router_api_base=router_api_base,
@@ -570,7 +686,13 @@ class ReactAgent:
                 api_base=api_base,
                 api_key=api_key,
             )
-        print(f"[Intent] intent={intent} source={intent_source} query={user_query[:40]!r}", flush=True)
+            intent = intent_res.intent
+            intent_source = intent_res.source
+            intent_confidence = intent_res.confidence
+        print(
+            f"[Intent] intent={intent} source={intent_source} conf={intent_confidence} query={user_query[:40]!r}",
+            flush=True,
+        )
 
         init_status_bar(
             analysis_stage="retrieval",
@@ -579,6 +701,8 @@ class ReactAgent:
             evidence_coverage="0/5 required dimensions",
             reviewer_role="compliance_officer" if intent == "compliance" else "analyst",
             intent=intent,
+            intent_source=intent_source,
+            intent_confidence=intent_confidence,
         )
 
         if is_mocked_graph:
@@ -625,6 +749,7 @@ class ReactAgent:
                 intent=intent,
                 deferral_min_dimensions=agent_cfg.deferral_min_dimensions,
                 enable_deferral=not is_mocked_graph,
+                deferral_confidence_threshold=agent_cfg.deferral_confidence_threshold,
             )
             advance_stage("deferred" if validation.deferred else "draft")
             checked_text = validation.annotated_text if (validation.warnings or validation.deferred) else final_text
@@ -657,6 +782,11 @@ class ReactAgent:
                 deferred=validation.deferred,
                 latency_ms=elapsed_ms,
                 tokens_used=tokens_used,
+                intent_source=intent_source,
+                intent_confidence=intent_confidence,
+                confidence_score=validation.confidence_score,
+                calibrated_confidence=validation.calibrated_confidence,
+                claim_verifications=validation.claim_verifications,
             )
             try:
                 get_trace_store().save(trace_obj)
@@ -670,9 +800,13 @@ class ReactAgent:
                     output_text=checked_text,
                     metadata={
                         "intent": intent,
+                        "intent_source": intent_source,
+                        "intent_confidence": intent_confidence,
                         "skill_version": skill_ver,
                         "red_line_triggered": validation.red_line_triggered,
                         "traceability_rate": validation.traceability_rate,
+                        "confidence_score": validation.confidence_score,
+                        "calibrated_confidence": validation.calibrated_confidence,
                     },
                 )
             except Exception:
@@ -680,7 +814,7 @@ class ReactAgent:
 
             return GeneratedAnswer(
                 query=user_query, answer=checked_text, sources=sources,
-                confidence=0.85 if sources else 0.7, is_fallback=False,
+                confidence=validation.calibrated_confidence, is_fallback=False,
                 tokens_used=tokens_used, latency_ms=elapsed_ms,
                 run_id=run_id, intent=intent,
                 confidence_level=validation.confidence_level,
@@ -721,7 +855,7 @@ class ReactAgent:
         set_current_user_id(user_id or "")
         reset_tool_counts()
 
-        intent, intent_source = await _resolve_intent(  # ★ Day 3.1
+        intent_res = await _resolve_intent_detailed(  # ★ Day 3.1 + P0 判断层
             user_query,
             router_model=router_model,
             router_api_base=router_api_base,
@@ -730,7 +864,13 @@ class ReactAgent:
             api_base=api_base,
             api_key=api_key,
         )
-        print(f"[Intent] intent={intent} source={intent_source} query={user_query[:40]!r}", flush=True)
+        intent = intent_res.intent
+        intent_source = intent_res.source
+        intent_confidence = intent_res.confidence
+        print(
+            f"[Intent] intent={intent} source={intent_source} conf={intent_confidence} query={user_query[:40]!r}",
+            flush=True,
+        )
 
         init_status_bar(
             analysis_stage="retrieval",
@@ -739,6 +879,8 @@ class ReactAgent:
             evidence_coverage="0/5 required dimensions",
             reviewer_role="compliance_officer" if intent == "compliance" else "analyst",
             intent=intent,
+            intent_source=intent_source,
+            intent_confidence=intent_confidence,
         )
 
         dynamic_mcp_tools = await self._load_dynamic_mcp(mcp_config)
