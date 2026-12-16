@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from config import PROJECT_ROOT
+from utils.embeddings import encode_texts
 
 
 def _safe_user_id(user_id: str) -> str:
@@ -139,6 +140,7 @@ class EpisodicStore:
         query: str,
         top_k: int = 5,
         max_age_days: Optional[int] = None,
+        min_semantic_sim: float = 0.52,
     ) -> list[dict]:
         with self._lock:
             rec = self._users.get(user_id)
@@ -147,19 +149,42 @@ class EpisodicStore:
         if not eps:
             return []
 
-        query_tokens = _tokenize(query)
         now = time.time()
-
-        scored: list[dict] = []
+        valid_eps: list[tuple[dict, float]] = []
         for e in eps:
-            e_tokens = _tokenize(e.get("content", ""))
-            overlap = _jaccard(query_tokens, e_tokens)
-            if overlap <= 0.0:
-                continue
-
             ts = e.get("ts") or now
-            age_days = (now - ts) / 86400.0
+            age_days = max(0.0, (now - ts) / 86400.0)
             if max_age_days is not None and age_days > max_age_days:
+                continue
+            valid_eps.append((e, age_days))
+
+        if not valid_eps:
+            return []
+
+        # 可选共享 BGE-M3 语义相似度（仅计算最近 60 条控制预算，严格阈值防无关误召回）
+        sem_sims: list[float] = [0.0] * len(valid_eps)
+        q_clean = (query or "").strip()
+        if q_clean:
+            recent_start = max(0, len(valid_eps) - 60)
+            recent_texts = [str(e.get("content") or "") for e, _ in valid_eps[recent_start:]]
+            try:
+                vecs = encode_texts([q_clean] + recent_texts, normalize=True)
+                if vecs and len(vecs) == len(recent_texts) + 1:
+                    q_vec = vecs[0]
+                    for offset, c_vec in enumerate(vecs[1:]):
+                        sim = sum(x * y for x, y in zip(q_vec, c_vec))
+                        if sim >= min_semantic_sim:
+                            sem_sims[recent_start + offset] = float(sim)
+            except Exception:
+                pass
+
+        query_tokens = _tokenize(query)
+        scored: list[dict] = []
+        for (e, age_days), sem_sim in zip(valid_eps, sem_sims):
+            e_tokens = _tokenize(e.get("content", ""))
+            lex_overlap = _jaccard(query_tokens, e_tokens)
+            overlap = max(lex_overlap, sem_sim)
+            if overlap <= 0.0:
                 continue
 
             decay = 0.5 ** (age_days / max(self.half_life_days, 1e-6))

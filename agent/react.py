@@ -85,8 +85,21 @@ _INTENT_TOOLS: dict[str, set[str]] = {
     "compliance": {"knowledge_search", "calculator"},
     "general": {"search", "calculator", "current_time"},
     "uncertain": {"search", "knowledge_search", "calculator", "current_time"},
+    "uncertain_compliance": {"knowledge_search", "calculator"},
 }
 _CONSTANT_TOOLS: set[str] = {"load_skill"}
+
+_COMPLIANCE_SENSITIVE_HINTS: tuple[str, ...] = (
+    "监管", "法务", "内幕", "保本", "保底", "洗钱", "风控", "证监会",
+    "银保监", "金融监管", "细则", "条例", "红线", "涉密", "内部文件",
+    "报备", "披露义务", "适当性", "私募", "合规官",
+)
+
+
+def _is_compliance_sensitive(query: str) -> bool:
+    """识别疑似涉及合规/内部监管的模糊查询，供 Fail-Closed 兜底禁用外网 search。"""
+    q_lower = (query or "").lower()
+    return any(hint in q_lower for hint in _COMPLIANCE_SENSITIVE_HINTS)
 
 _INTENT_PROTOTYPES: dict[str, list[str]] = {
     "equity_snapshot": [
@@ -341,6 +354,11 @@ async def _resolve_intent_detailed(
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     final_intent = jres.choice if jres.choice in _INTENT_TOOLS else "uncertain"
     final_source = jres.source if jres.accepted or jres.source.startswith("llm:") else "fallback"
+
+    # Fail-Closed 安全隔离：疑似涉及合规/内部监管但置信度不足时，落入 uncertain_compliance 禁用外网 search
+    if final_intent == "uncertain" and _is_compliance_sensitive(q):
+        final_intent = "uncertain_compliance"
+        final_source = f"{final_source}:fail_closed"
 
     _cache_intent(h, final_intent, final_source, jres.confidence, jres.abstained)
     return IntentResolution(
@@ -699,7 +717,7 @@ class ReactAgent:
             report_period=_extract_report_period(user_query),
             tool_budget_remaining=10,
             evidence_coverage="0/5 required dimensions",
-            reviewer_role="compliance_officer" if intent == "compliance" else "analyst",
+            reviewer_role="compliance_officer" if intent in ("compliance", "uncertain_compliance") else "analyst",
             intent=intent,
             intent_source=intent_source,
             intent_confidence=intent_confidence,
@@ -877,7 +895,7 @@ class ReactAgent:
             report_period=_extract_report_period(user_query),
             tool_budget_remaining=10,
             evidence_coverage="0/5 required dimensions",
-            reviewer_role="compliance_officer" if intent == "compliance" else "analyst",
+            reviewer_role="compliance_officer" if intent in ("compliance", "uncertain_compliance") else "analyst",
             intent=intent,
             intent_source=intent_source,
             intent_confidence=intent_confidence,

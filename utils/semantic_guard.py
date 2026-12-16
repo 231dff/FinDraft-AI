@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 from dataclasses import dataclass
@@ -244,6 +245,22 @@ def check_semantic_input_guard(
                 flagged=[tag],
             )
     return GuardResult()
+
+
+async def acheck_semantic_input_guard(
+    query: str,
+    history: Optional[list[dict[str, str]]] = None,
+    min_sim: float = 0.60,
+    min_margin: float = 0.05,
+) -> GuardResult:
+    """输入侧语义护栏异步非阻塞版本，将 BGE-M3 同步推理隔离出主事件循环。"""
+    return await asyncio.to_thread(
+        check_semantic_input_guard,
+        query,
+        history,
+        min_sim,
+        min_margin,
+    )
 
 
 def check_preflight_gate(query: str) -> PreflightResult:

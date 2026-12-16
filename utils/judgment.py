@@ -422,6 +422,27 @@ def choose_sync(
     )
 
 
+async def _choose_local_bge_async(
+    query: str,
+    candidates: dict[str, list[str]],
+    *,
+    fallback_label: str,
+    threshold: float,
+    min_sim: float,
+    min_margin: float,
+) -> Optional[JudgmentChoiceResult]:
+    """将本地 BGE-M3 同步推理隔离到工作线程，避免阻塞主异步事件循环。"""
+    return await asyncio.to_thread(
+        _choose_local_bge,
+        query,
+        candidates,
+        fallback_label=fallback_label,
+        threshold=threshold,
+        min_sim=min_sim,
+        min_margin=min_margin,
+    )
+
+
 async def choose(
     query: str,
     candidates: dict[str, list[str]],
@@ -450,7 +471,7 @@ async def choose(
     if jev_res is not None and jev_res.accepted:
         return jev_res
 
-    local_res = _choose_local_bge(
+    local_res = await _choose_local_bge_async(
         query,
         candidates,
         fallback_label=fallback_label,

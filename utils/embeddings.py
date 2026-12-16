@@ -13,8 +13,10 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -25,6 +27,16 @@ _embedder = None
 _embedder_path: str = ""
 _embedder_dim: int = 0
 _embedder_failed: bool = False
+_encode_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _get_encode_semaphore(max_concurrency: int = 2) -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _encode_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+        _encode_semaphores[loop] = sem
+    return sem
 
 
 def resolve_bge_m3_path(override: Optional[str] = None) -> Optional[Path]:
@@ -95,6 +107,23 @@ def encode_texts(texts: list[str], normalize: bool = True) -> Optional[list[list
         return None
     vectors = model.encode(texts, normalize_embeddings=normalize, show_progress_bar=False)
     return vectors.tolist()
+
+
+async def aencode_texts(
+    texts: list[str],
+    normalize: bool = True,
+    max_concurrency: int = 2,
+) -> Optional[list[list[float]]]:
+    """
+    异步非阻塞向量化封装：
+    通过 asyncio.to_thread + 有界 Semaphore 将 BGE-M3 同步推理隔离出主事件循环，
+    避免高并发下阻塞 FastAPI / SSE 心跳与健康检查。
+    """
+    if not texts:
+        return []
+    sem = _get_encode_semaphore(max_concurrency=max_concurrency)
+    async with sem:
+        return await asyncio.to_thread(encode_texts, texts, normalize)
 
 
 def get_embedder_info() -> dict:

@@ -57,6 +57,17 @@ tokens_consumed_total = Counter(
     registry=_METRICS_REGISTRY,
 )
 
+prompt_cache_tokens_total = Counter(
+    "prompt_cache_tokens_total", "Prefix Cache Token 统计 (cached / prompt)",
+    ["kind"],
+    registry=_METRICS_REGISTRY,
+)
+
+prompt_cache_hit_ratio = Gauge(
+    "prompt_cache_hit_ratio", "Prefix Cache 最近/累计命中率",
+    registry=_METRICS_REGISTRY,
+)
+
 active_sessions_gauge = Gauge(
     "active_sessions", "当前活跃会话数",
     registry=_METRICS_REGISTRY,
@@ -234,11 +245,42 @@ def record_search(provider: str, status: str, duration: float) -> None:
     search_duration_seconds.labels(provider=provider).observe(duration)
 
 
+_cache_stats_lock = threading.Lock()
+_total_prompt_tokens = 0
+_total_cached_tokens = 0
+
+
 def record_tokens(input_tokens: int, output_tokens: int) -> None:
     if input_tokens > 0:
         tokens_consumed_total.labels(type="input").inc(input_tokens)
     if output_tokens > 0:
         tokens_consumed_total.labels(type="output").inc(output_tokens)
+
+
+def record_prompt_cache(prompt_tokens: int, cached_tokens: int) -> float:
+    """记录 Prefix Cache 命中 Token 并更新命中率 Gauge，返回累计命中率。"""
+    global _total_prompt_tokens, _total_cached_tokens
+    p = max(0, int(prompt_tokens or 0))
+    c = max(0, min(p, int(cached_tokens or 0)))
+    if p > 0:
+        prompt_cache_tokens_total.labels(kind="prompt").inc(p)
+    if c > 0:
+        prompt_cache_tokens_total.labels(kind="cached").inc(c)
+    with _cache_stats_lock:
+        _total_prompt_tokens += p
+        _total_cached_tokens += c
+        ratio = (_total_cached_tokens / _total_prompt_tokens) if _total_prompt_tokens > 0 else 0.0
+    prompt_cache_hit_ratio.set(round(ratio, 4))
+    return round(ratio, 4)
+
+
+def reset_prompt_cache_stats() -> None:
+    """重置累计 Prefix Cache 统计（主要供测试使用）。"""
+    global _total_prompt_tokens, _total_cached_tokens
+    with _cache_stats_lock:
+        _total_prompt_tokens = 0
+        _total_cached_tokens = 0
+    prompt_cache_hit_ratio.set(0.0)
 
 
 def record_llm_call(operation: str, duration: float) -> None:

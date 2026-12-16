@@ -242,6 +242,10 @@ class AgentConfig(BaseSettings):
     interactive_max_retries: int = Field(default=2, ge=0, le=5)
     interactive_base_delay: float = Field(default=0.3, gt=0.0)
     interactive_max_delay: float = Field(default=3.0, gt=0.0)
+    # ★ 第 1 梯队：流式句级护栏与分级记忆准入
+    stream_sentence_guard_enabled: bool = Field(default=True)
+    compliance_buffer_before_flush: bool = Field(default=True)
+    memory_auto_approve_low_risk: bool = Field(default=False)
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

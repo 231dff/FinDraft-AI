@@ -32,12 +32,14 @@ from utils.evidence_validator import (
     get_evidence_pool,
     get_stage_sequence,
     get_tool_trace,
+    detect_red_lines,
     validate_draft,
 )
 from utils.guardrails import check_input_guardrails, check_tool_abuse_input
-from utils.semantic_guard import check_preflight_gate, check_semantic_input_guard
+from utils.semantic_guard import acheck_semantic_input_guard, check_preflight_gate
 from utils.helpers import count_tokens, generate_session_id
 from utils.llm_factory import build_llm
+from utils.metrics import record_prompt_cache
 from utils.trace import RunTrace, get_trace_store, new_run_id
 
 
@@ -63,6 +65,91 @@ def _sse_event(event: str, data: dict) -> str:
     payload = _safe_str(payload)
     event = _safe_str(event)
     return f"event: {event}\ndata: {payload}\n\n"
+
+
+_STREAM_SENT_END_RE = re.compile(r"[。！？\n；;]")
+
+
+class SentenceStreamGuard:
+    """
+    流式句级滑动缓冲护栏：
+    攒够完整句子（或达到 max_buffer_chars）后再过轻量红线检查，
+    命中越权红线的句子直接扣留不推向前端 token 流。
+    """
+
+    def __init__(self, max_buffer_chars: int = 48):
+        self.max_buffer_chars = max(16, int(max_buffer_chars))
+        self._buf = ""
+        self.blocked_segments: list[str] = []
+        self.red_line_reasons: list[str] = []
+
+    def _inspect_and_emit(self, segment: str) -> list[str]:
+        if not segment:
+            return []
+        hit, reasons = detect_red_lines(segment)
+        if hit:
+            self.blocked_segments.append(segment)
+            for r in reasons:
+                if r not in self.red_line_reasons:
+                    self.red_line_reasons.append(r)
+            return []
+        return [segment]
+
+    def feed(self, chunk: str) -> list[str]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        out: list[str] = []
+        while self._buf:
+            m = _STREAM_SENT_END_RE.search(self._buf)
+            if m:
+                end = m.end()
+                seg = self._buf[:end]
+                self._buf = self._buf[end:]
+                out.extend(self._inspect_and_emit(seg))
+            elif len(self._buf) >= self.max_buffer_chars:
+                seg = self._buf
+                self._buf = ""
+                out.extend(self._inspect_and_emit(seg))
+            else:
+                break
+        return out
+
+    def flush(self) -> list[str]:
+        if not self._buf:
+            return []
+        seg = self._buf
+        self._buf = ""
+        return self._inspect_and_emit(seg)
+
+
+def _extract_prompt_cache_usage(output_msg) -> tuple[int, int]:
+    """从 LangChain AIMessage 的 usage_metadata / response_metadata 中提取 (prompt_tokens, cached_tokens)。"""
+    if output_msg is None:
+        return 0, 0
+    prompt_tokens = 0
+    cached_tokens = 0
+
+    um = getattr(output_msg, "usage_metadata", None)
+    if isinstance(um, dict):
+        prompt_tokens = int(um.get("input_tokens") or 0)
+        details = um.get("input_token_details") or {}
+        if isinstance(details, dict):
+            cached_tokens = int(details.get("cache_read") or details.get("cached_tokens") or 0)
+
+    if prompt_tokens == 0:
+        rm = getattr(output_msg, "response_metadata", None)
+        if isinstance(rm, dict):
+            tu = rm.get("token_usage") or rm.get("usage") or {}
+            if isinstance(tu, dict):
+                prompt_tokens = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+                ptd = tu.get("prompt_tokens_details") or {}
+                if isinstance(ptd, dict):
+                    cached_tokens = int(ptd.get("cached_tokens") or 0)
+                if cached_tokens == 0:
+                    cached_tokens = int(tu.get("prompt_cache_hit_tokens") or 0)
+
+    return prompt_tokens, cached_tokens
 
 
 def _extract_sources_from_tool_output(output) -> list[Source]:
@@ -147,7 +234,7 @@ async def run_stream_sse(
         if not guard.blocked:
             guard = check_tool_abuse_input(user_query)
         if not guard.blocked:
-            guard = check_semantic_input_guard(user_query, history=history[:-1])
+            guard = await acheck_semantic_input_guard(user_query, history=history[:-1])
         if guard.blocked:
             refusal = f"抱歉，{guard.reason or '该请求不符合安全与合规边界'}，已拒绝处理。"
             try:
@@ -318,6 +405,14 @@ async def run_stream_sse(
         aiter = stream.__aiter__()
 
         first_chunk_received = False
+        stream_guard = SentenceStreamGuard() if agent_cfg.stream_sentence_guard_enabled else None
+        emitted_any_token = False
+
+        def _is_compliance_buffered() -> bool:
+            if not agent_cfg.compliance_buffer_before_flush:
+                return False
+            cur_intent = (get_status_bar() or {}).get("intent", "general")
+            return cur_intent in ("compliance", "uncertain_compliance")
 
         while True:
             try:
@@ -410,13 +505,18 @@ async def run_stream_sse(
 
                 text = tag_buffer + text
                 tag_buffer = ""
+                compliance_buffered = _is_compliance_buffered()
                 while text:
                     if not in_reasoning_mode:
                         if "<thought>" in text:
                             before, after = text.split("<thought>", 1)
                             if before:
                                 answer_text += before
-                                yield _sse_event("token", {"text": before})
+                                if not compliance_buffered:
+                                    segs = stream_guard.feed(before) if stream_guard else [before]
+                                    for seg in segs:
+                                        emitted_any_token = True
+                                        yield _sse_event("token", {"text": seg})
                             in_reasoning_mode = True
                             text = after
                         elif text.endswith("<") or text.endswith("<t") or text.endswith("<th"):
@@ -424,7 +524,11 @@ async def run_stream_sse(
                             break
                         else:
                             answer_text += text
-                            yield _sse_event("token", {"text": text})
+                            if not compliance_buffered:
+                                segs = stream_guard.feed(text) if stream_guard else [text]
+                                for seg in segs:
+                                    emitted_any_token = True
+                                    yield _sse_event("token", {"text": seg})
                             break
                     else:
                         if "</thought>" in text:
@@ -439,6 +543,11 @@ async def run_stream_sse(
                         else:
                             yield _sse_event("reasoning", {"text": text})
                             break
+
+            elif kind == "on_chat_model_end":
+                p_toks, c_toks = _extract_prompt_cache_usage(data.get("output"))
+                if p_toks > 0:
+                    record_prompt_cache(p_toks, c_toks)
 
             elif kind == "on_tool_start":
                 name = event.get("name", "")
@@ -495,6 +604,12 @@ async def run_stream_sse(
                             "evidence_items": [e.to_dict() for e in ev_pool],
                         },
                     )
+
+        # 刷新句级流式缓冲末尾残留片段
+        if stream_guard and not is_fallback_mode and not _is_compliance_buffered():
+            for seg in stream_guard.flush():
+                emitted_any_token = True
+                yield _sse_event("token", {"text": seg})
 
         # 空回复兜底机制
         if not answer_text.strip() and not is_fallback_mode:
@@ -561,7 +676,12 @@ async def run_stream_sse(
 
         if validation.warnings or validation.deferred or validation.red_line_triggered:
             answer_text = _safe_str(validation.annotated_text)
-            yield _sse_event("revise", {"text": answer_text})
+            if not emitted_any_token:
+                yield _sse_event("token", {"text": answer_text})
+            else:
+                yield _sse_event("revise", {"text": answer_text})
+        elif not emitted_any_token and answer_text.strip():
+            yield _sse_event("token", {"text": answer_text})
 
         elapsed_ms = (time.perf_counter() - start) * 1000
         tokens_used = count_tokens(answer_text)

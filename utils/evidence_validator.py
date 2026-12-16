@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Optional
 
-from utils.calibration import IsotonicCalibrator, recommend_deferral_threshold
+from utils.calibration import AdaptiveCalibrator, IsotonicCalibrator, recommend_deferral_threshold
 from utils.judgment import batch_items, verify_truth
 
 
@@ -57,6 +57,7 @@ class ValidationResult:
     calibrated_confidence: float = 0.65
     llm_self_reported_confidence: str = ""
     period_mismatches: list[str] = field(default_factory=list)
+    metric_mismatches: list[str] = field(default_factory=list)
     claim_verifications: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -291,7 +292,7 @@ def _get_online_calibrator(min_samples: int = 10) -> tuple[Optional[IsotonicCali
             probs.append(float(rec.get("raw_prob", 0.65)))
             labels.append(is_correct)
 
-        cal = IsotonicCalibrator().fit(probs, labels)
+        cal = AdaptiveCalibrator(min_isotonic_samples=50).fit(probs, labels)
         cal_probs = cal.transform(probs)
         rec_thr = recommend_deferral_threshold(cal_probs, labels, target_precision=0.80)
         with _calibrator_lock:
@@ -307,6 +308,82 @@ def _score_to_level(score: float) -> str:
     if score >= 0.48:
         return "medium"
     return "low"
+
+
+_METRIC_BINDING_GROUPS: list[tuple[str, str, tuple[str, ...]]] = [
+    ("rd_ratio", "研发费用率", ("研发费用率", "研发投入占比")),
+    ("gross_margin", "毛利率", ("综合毛利率", "汽车业务毛利率", "毛利率")),
+    ("rd_expense", "研发费用", ("研发费用", "研发投入", "研发支出")),
+    ("net_profit", "净利润", ("归母净利润", "扣非净利润", "净利润")),
+    ("revenue", "营业收入", ("营业收入", "总营收", "营收")),
+    ("operating_cashflow", "经营现金流", ("经营活动现金流", "经营现金流")),
+    ("overdue_debt", "逾期债务", ("到期债务逾期", "逾期债务")),
+]
+_METRIC_KEYWORD_PAIRS = sorted(
+    [(kw, key, label) for key, label, kws in _METRIC_BINDING_GROUPS for kw in kws],
+    key=lambda x: len(x[0]),
+    reverse=True,
+)
+_METRIC_KW_RE = re.compile(
+    "(?P<kw>" + "|".join(re.escape(kw) for kw, _, _ in _METRIC_KEYWORD_PAIRS) + ")"
+    r"[^\n。；;，,|]{0,12}?"
+    r"(?P<num>\d+(?:\.\d+)?)"
+)
+_KW_TO_META = {kw: (key, label) for kw, key, label in _METRIC_KEYWORD_PAIRS}
+
+
+def _extract_metric_bindings(text: str) -> list[tuple[str, str, str]]:
+    """从文本中提取邻近的 (metric_key, metric_label, normalized_num) 绑定关系。"""
+    clean = (text or "").replace(",", "").replace("，", "")
+    bindings: list[tuple[str, str, str]] = []
+    for m in _METRIC_KW_RE.finditer(clean):
+        kw = m.group("kw")
+        raw_num = m.group("num")
+        if raw_num.startswith("20") and len(raw_num) == 4:
+            continue
+        norm = _normalize_num_token(raw_num)
+        key, label = _KW_TO_META[kw]
+        bindings.append((key, label, norm))
+    return bindings
+
+
+def _detect_metric_number_mismatches(
+    draft_text: str,
+    pool_map: dict[str, EvidenceItem],
+) -> list[str]:
+    """
+    检测财务“指标-数值”三元组张冠李戴（例如原文写营收922亿/净利润100亿，草稿写成净利润922亿）。
+    """
+    mismatches: list[str] = []
+    for line in (draft_text or "").splitlines():
+        line_cites = [f"E{n}" for n in _CITATION_RE.findall(line)]
+        if not line_cites:
+            continue
+        valid_quotes = "\n".join(pool_map[eid].quote for eid in line_cites if eid in pool_map)
+        if not valid_quotes.strip():
+            continue
+
+        ev_bindings = _extract_metric_bindings(valid_quotes)
+        if not ev_bindings:
+            continue
+
+        ev_by_metric: dict[str, set[str]] = {}
+        ev_by_num: dict[str, set[str]] = {}
+        for m_key, _label, num in ev_bindings:
+            ev_by_metric.setdefault(m_key, set()).add(num)
+            ev_by_num.setdefault(num, set()).add(m_key)
+
+        for c_key, c_label, c_num in _extract_metric_bindings(line):
+            if c_key in ev_by_metric and c_num not in ev_by_metric[c_key]:
+                expected = "/".join(sorted(ev_by_metric[c_key]))
+                msg = f"{c_label}={c_num} 与证据口径({expected})不符 (near {','.join(line_cites)})"
+                if msg not in mismatches:
+                    mismatches.append(msg)
+            elif c_num in ev_by_num and c_key not in ev_by_num[c_num]:
+                msg = f"{c_label} 错绑数值 {c_num} (near {','.join(line_cites)})"
+                if msg not in mismatches:
+                    mismatches.append(msg)
+    return mismatches
 
 
 def _verify_cited_claims(
@@ -425,8 +502,9 @@ def validate_draft(
             f"以下引用数字未在对应证据原文或计算记录中核实: {', '.join(unverified_numbers[:5])}"
         )
 
-    # 后置批量事实与报告期核验
+    # 后置批量事实与报告期核验 + 指标-数值三元组错绑检测
     period_mismatches: list[str] = []
+    metric_mismatches: list[str] = []
     claim_verifications: list[dict] = []
     if enable_claim_verification and pool_map:
         period_mismatches, claim_verifications = _verify_cited_claims(
@@ -434,13 +512,16 @@ def validate_draft(
             pool_map,
             max_claim_checks=max_claim_checks,
         )
+        metric_mismatches = _detect_metric_number_mismatches(draft_text or "", pool_map)
         if period_mismatches:
             warnings.append(f"报告期一致性告警: {'; '.join(period_mismatches[:3])}")
+        if metric_mismatches:
+            warnings.append(f"指标数值错绑告警: {'; '.join(metric_mismatches[:3])}")
         unsupported_claims = [
             c for c in claim_verifications
             if c.get("verdict") == "unsupported" and c.get("source") != "period_conflict"
         ]
-        if unsupported_claims and not unverified_numbers:
+        if unsupported_claims and not unverified_numbers and not metric_mismatches:
             warnings.append(f"存在 {len(unsupported_claims)} 条陈述与引用证据语义支撑度不足")
 
     # 溯源率：有效引用数 / 总引用数；若存在关键数字却零引用则视为 0.0
@@ -498,6 +579,7 @@ def validate_draft(
             + 0.10 * (1.0 if pool else 0.0)
         )
         raw_score -= 0.25 * len(period_mismatches)
+        raw_score -= 0.30 * len(metric_mismatches)
         raw_score -= 0.15 * len(unverified_numbers)
         unsupported_cnt = sum(1 for c in claim_verifications if c.get("verdict") == "unsupported")
         raw_score -= 0.15 * unsupported_cnt
@@ -517,7 +599,7 @@ def validate_draft(
     )
 
     confidence_level = _score_to_level(calibrated_confidence)
-    if red_line_triggered or missing_ids or len(unverified_numbers) >= 2 or period_mismatches:
+    if red_line_triggered or missing_ids or len(unverified_numbers) >= 2 or period_mismatches or metric_mismatches:
         confidence_level = "low"
     elif not pool and intent in high_stakes_intents:
         confidence_level = "low"
@@ -542,6 +624,7 @@ def validate_draft(
             or red_line_triggered
             or len(unverified_numbers) >= 2
             or period_mismatches
+            or metric_mismatches
         )
         if not pool and not already_deferred and _numbers_in_text(draft_text or ""):
             deferred = True
@@ -560,7 +643,7 @@ def validate_draft(
             missing_dimensions = ["补充当期核验信源", "人工复核关键数字与报告期"]
 
     annotated = draft_text or ""
-    if missing_ids or unverified_numbers or period_mismatches or sem_review_warnings:
+    if missing_ids or unverified_numbers or period_mismatches or metric_mismatches or sem_review_warnings:
         for mid in missing_ids:
             annotated = annotated.replace(f"[{mid}]", f"[{mid} ⚠️待核实:引用不存在]")
         if "[待核实]" not in annotated and warnings:
@@ -603,5 +686,6 @@ def validate_draft(
         calibrated_confidence=calibrated_confidence,
         llm_self_reported_confidence=llm_self_reported_confidence,
         period_mismatches=period_mismatches,
+        metric_mismatches=metric_mismatches,
         claim_verifications=claim_verifications,
     )

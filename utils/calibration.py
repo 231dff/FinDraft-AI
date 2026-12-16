@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Optional
 
 
 def compute_ece(probs: list[float], labels: list[int], n_bins: int = 5) -> float:
@@ -128,3 +130,103 @@ def recommend_deferral_threshold(
         if prec >= target_precision:
             return cand
     return 0.80
+
+
+def _sigmoid(z: float) -> float:
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-min(z, 30.0)))
+    ez = math.exp(max(z, -30.0))
+    return ez / (1.0 + ez)
+
+
+class PlattCalibrator:
+    """
+    纯 Python 参数化 Platt Scaling 校准器：p = sigmoid(a * s + b)。
+    仅含 2 个参数并带 L2 正则，适合小样本（<50）场景，防止 PAVA 阶梯过拟合。
+    """
+
+    def __init__(self, l2_reg: float = 0.05, lr: float = 0.25, epochs: int = 400) -> None:
+        self.l2_reg = float(l2_reg)
+        self.lr = float(lr)
+        self.epochs = int(epochs)
+        self.a: float = 1.0
+        self.b: float = 0.0
+        self._fitted: bool = False
+
+    def fit(self, probs: list[float], labels: list[int]) -> "PlattCalibrator":
+        n = len(probs)
+        if n == 0 or n != len(labels):
+            self._fitted = False
+            return self
+
+        ys = [1.0 if y else 0.0 for y in labels]
+        pos = sum(ys)
+        neg = n - pos
+        # Platt 目标平滑（避免全 0 或全 1 时权重发散）
+        t_pos = (pos + 1.0) / (pos + 2.0)
+        t_neg = 1.0 / (neg + 2.0)
+        targets = [t_pos if y > 0.5 else t_neg for y in ys]
+
+        a = 2.0
+        b = -1.0
+        for _ in range(self.epochs):
+            grad_a = 0.0
+            grad_b = 0.0
+            for x, t in zip(probs, targets):
+                p = _sigmoid(a * x + b)
+                err = p - t
+                grad_a += err * x
+                grad_b += err
+            grad_a = grad_a / n + self.l2_reg * a
+            grad_b = grad_b / n + self.l2_reg * b
+            a -= self.lr * grad_a
+            b -= self.lr * grad_b
+
+        # 保持单调非降方向（a >= 0）
+        self.a = max(0.0, a)
+        self.b = b
+        self._fitted = True
+        return self
+
+    def predict(self, p: float) -> float:
+        x = min(1.0, max(0.0, float(p)))
+        if not self._fitted:
+            return round(x, 4)
+        return round(_sigmoid(self.a * x + self.b), 4)
+
+    def transform(self, probs: list[float]) -> list[float]:
+        return [self.predict(p) for p in probs]
+
+
+class AdaptiveCalibrator:
+    """
+    样本量自适应校准器：
+    - 样本数 < min_isotonic_samples（默认 50）：使用 PlattCalibrator（平滑抗过拟合）
+    - 样本数 >= min_isotonic_samples：切换为 IsotonicCalibrator (PAVA)
+    """
+
+    def __init__(self, min_isotonic_samples: int = 50) -> None:
+        self.min_isotonic_samples = max(10, int(min_isotonic_samples))
+        self.method: str = "identity"
+        self._inner: Optional[object] = None
+
+    def fit(self, probs: list[float], labels: list[int]) -> "AdaptiveCalibrator":
+        if not probs or len(probs) != len(labels):
+            self.method = "identity"
+            self._inner = None
+            return self
+        if len(probs) >= self.min_isotonic_samples:
+            self._inner = IsotonicCalibrator().fit(probs, labels)
+            self.method = "isotonic"
+        else:
+            self._inner = PlattCalibrator().fit(probs, labels)
+            self.method = "platt"
+        return self
+
+    def predict(self, p: float) -> float:
+        if self._inner is None:
+            return round(min(1.0, max(0.0, float(p))), 4)
+        return float(self._inner.predict(p))  # type: ignore[attr-defined]
+
+    def transform(self, probs: list[float]) -> list[float]:
+        return [self.predict(p) for p in probs]

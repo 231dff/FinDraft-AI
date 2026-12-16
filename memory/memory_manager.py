@@ -27,6 +27,8 @@ from memory.fact_extractor import extract_facts
 from memory.fact_store import FactStore, get_fact_store
 from memory.sanitize import wrap_untrusted_memory
 
+LOW_RISK_PREFERENCE_KEYS = frozenset({"偏好", "输出格式偏好", "语言偏好"})
+
 
 @dataclass
 class MemoryContext:
@@ -62,14 +64,31 @@ class MemoryManager:
         fact_store: Optional[FactStore] = None,
         episodic_store: Optional[EpisodicStore] = None,
         require_human_approval: bool = False,
+        auto_approve_low_risk: bool = False,
         max_snapshot_sessions: int = 512,
     ):
         self.facts = fact_store or get_fact_store()
         self.episodes = episodic_store or get_episodic_store()
         self.require_human_approval = bool(require_human_approval)
+        self.auto_approve_low_risk = bool(auto_approve_low_risk)
         self._max_snapshot_sessions = max(16, int(max_snapshot_sessions))
         self._session_snapshots: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._lock = threading.Lock()
+
+    def _split_tiered_facts(self, facts: list[dict]) -> tuple[list[dict], list[dict]]:
+        """按风险分层拆分事实：(直接写入低风险偏好, 需人工审批的高风险事实)。"""
+        if not self.require_human_approval:
+            return facts, []
+        if not self.auto_approve_low_risk:
+            return [], facts
+        direct: list[dict] = []
+        gated: list[dict] = []
+        for f in facts:
+            if (f.get("key") or "").strip() in LOW_RISK_PREFERENCE_KEYS:
+                direct.append(f)
+            else:
+                gated.append(f)
+        return direct, gated
 
     # ── 召回 ──
     def recall(
@@ -178,14 +197,15 @@ class MemoryManager:
             if role == "user":
                 facts = extract_facts_sync(content, use_llm=extract_llm)
                 if facts:
-                    if self.require_human_approval:
+                    direct_facts, gated_facts = self._split_tiered_facts(facts)
+                    if direct_facts:
+                        self.facts.upsert(user_id, direct_facts)
+                        facts_added = len(direct_facts)
+                    if gated_facts:
                         proposed = self.facts.propose_candidates(
-                            user_id, facts, source_session_id=session_id
+                            user_id, gated_facts, source_session_id=session_id
                         )
                         candidates_proposed = len(proposed)
-                    else:
-                        self.facts.upsert(user_id, facts)
-                        facts_added = len(facts)
 
             res = {
                 "episodes": self.episodes.count(user_id),
@@ -224,14 +244,15 @@ class MemoryManager:
         with self._lock:
             self.episodes.append(user_id, session_id, role, content)
             if facts:
-                if self.require_human_approval:
+                direct_facts, gated_facts = self._split_tiered_facts(facts)
+                if direct_facts:
+                    self.facts.upsert(user_id, direct_facts)
+                    facts_added = len(direct_facts)
+                if gated_facts:
                     proposed = self.facts.propose_candidates(
-                        user_id, facts, source_session_id=session_id
+                        user_id, gated_facts, source_session_id=session_id
                     )
                     candidates_proposed = len(proposed)
-                else:
-                    self.facts.upsert(user_id, facts)
-                    facts_added = len(facts)
 
         res = {
             "episodes": self.episodes.count(user_id),
@@ -266,7 +287,9 @@ _memory_manager: Optional[MemoryManager] = None
 def get_memory_manager() -> MemoryManager:
     global _memory_manager
     if _memory_manager is None:
+        cfg = get_agent_config()
         _memory_manager = MemoryManager(
-            require_human_approval=get_agent_config().memory_require_human_approval
+            require_human_approval=cfg.memory_require_human_approval,
+            auto_approve_low_risk=cfg.memory_auto_approve_low_risk,
         )
     return _memory_manager
