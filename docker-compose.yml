@@ -26,6 +26,10 @@ services:
       - BGE_MODEL_PATH=/app/models/bge-m3
       # 容器内连宿主机 TencentDB-Agent-Memory Gateway
       - TDAI_GATEWAY_URL=http://host.docker.internal:8420
+      # ★ 第 2 梯队：分布式存储后端（切换 POSTGRES_DSN + STORAGE_BACKEND=postgres + RAG_BACKEND=pgvector）
+      - POSTGRES_DSN=${POSTGRES_DSN:-postgresql+psycopg://findraft:findraft@postgres:5432/findraft}
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-postgres}
+      - RAG_BACKEND=${RAG_BACKEND:-pgvector}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -35,7 +39,10 @@ services:
     networks:
       - search-network
     depends_on:
-      - redis                         # ★ 新增：等待 Redis 启动
+      redis:                          # ★ 新增：等待 Redis 启动
+        condition: service_started
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
       interval: 30s
@@ -127,6 +134,27 @@ services:
     depends_on:
       - prometheus
 
+  # ==================== 4.5. PostgreSQL + pgvector（第 2 梯队分布式无状态存储） ====================
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: findraft-postgres
+    environment:
+      - POSTGRES_USER=findraft
+      - POSTGRES_PASSWORD=findraft
+      - POSTGRES_DB=findraft
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U findraft -d findraft"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - search-network
+    restart: unless-stopped
+
 networks:
   search-network:
     driver: bridge
@@ -139,4 +167,6 @@ volumes:
   kb_data:
     driver: local
   redis_data:                         # ★ 新增：Redis 持久化数据卷
+    driver: local
+  postgres_data:                      # ★ 第 2 梯队：PostgreSQL + pgvector 持久化数据卷
     driver: local

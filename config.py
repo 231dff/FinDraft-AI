@@ -191,6 +191,8 @@ class TdaiConfig(BaseSettings):
 
 class AgentConfig(BaseSettings):
     max_search_results: int = 10
+    search_chunk_max_chars: int = Field(default=600, ge=150, le=4000)
+    search_total_max_chars: int = Field(default=2800, ge=600, le=12000)
     search_depth: str = "advanced"
     search_timeout: float = 15.0
     include_domains: list[str] = []
@@ -238,6 +240,7 @@ class AgentConfig(BaseSettings):
     judgment_model: str = Field(default="winnow-12b")
     judgment_timeout: float = Field(default=5.0, gt=0.0)
     intent_confidence_threshold: float = Field(default=0.60, ge=0.0, le=1.0)
+    judgment_temperature: float = Field(default=0.08, gt=0.0, le=2.0)
     deferral_confidence_threshold: float = Field(default=0.45, ge=0.0, le=1.0)
     interactive_max_retries: int = Field(default=2, ge=0, le=5)
     interactive_base_delay: float = Field(default=0.3, gt=0.0)
@@ -246,6 +249,10 @@ class AgentConfig(BaseSettings):
     stream_sentence_guard_enabled: bool = Field(default=True)
     compliance_buffer_before_flush: bool = Field(default=True)
     memory_auto_approve_low_risk: bool = Field(default=False)
+    # ★ 第 2 梯队：分布式无状态存储后端（json / sqlite / postgres）与 RAG 后端（json / chroma / sql / pgvector）
+    storage_backend: str = Field(default="json")
+    storage_sqlite_path: str = Field(default="./data/findraft.db")
+    rag_backend: str = Field(default="json")
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
 

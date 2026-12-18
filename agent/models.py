@@ -69,6 +69,8 @@ class GeneratedAnswer(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     is_fallback: bool = False
     tokens_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     latency_ms: float = 0.0
     run_id: str = ""
     intent: str = "general"

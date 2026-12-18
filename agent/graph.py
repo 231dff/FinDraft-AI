@@ -51,6 +51,12 @@ class SearchAgent:
         user_query: str,
         session_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        model_override: Optional[str] = None,
+        api_base: Optional[str] = None,
+        api_key: Optional[str] = None,
+        router_model: Optional[str] = None,
+        router_api_base: Optional[str] = None,
+        router_api_key: Optional[str] = None,
     ) -> GeneratedAnswer:
         """执行完整的 ReAct 问答流水线"""
         agent_cfg = get_agent_config()
@@ -120,6 +126,12 @@ class SearchAgent:
             history,
             memory_context=memory_context,
             user_id=user_id,
+            model_override=model_override,
+            api_base=api_base,
+            api_key=api_key,
+            router_model=router_model,
+            router_api_base=router_api_base,
+            router_api_key=router_api_key,
             dynamic_episodes=dynamic_episodes,
         )
 

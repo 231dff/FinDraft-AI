@@ -163,6 +163,7 @@ def _choose_local_bge(
     threshold: float,
     min_sim: float,
     min_margin: float,
+    temperature: Optional[float] = None,
 ) -> Optional[JudgmentChoiceResult]:
     t0 = time.perf_counter()
     q = (query or "").strip()
@@ -182,7 +183,8 @@ def _choose_local_bge(
     for label, pvecs in proto_vecs.items():
         raw_sims[label] = max((_dot(q_vec, pv) for pv in pvecs), default=-1.0)
 
-    probs = _softmax_probs(raw_sims)
+    temp = temperature if temperature is not None else float(getattr(get_agent_config(), "judgment_temperature", 0.08))
+    probs = _softmax_probs(raw_sims, temperature=temp)
     ranked = sorted(raw_sims.items(), key=lambda item: item[1], reverse=True)
     top_label, top_sim = ranked[0]
     second_sim = ranked[1][1] if len(ranked) > 1 else -1.0
@@ -377,6 +379,7 @@ def choose_sync(
     threshold: float = 0.60,
     min_sim: float = 0.42,
     min_margin: float = 0.04,
+    temperature: Optional[float] = None,
     heuristic_fallback: Optional[Callable[[str], str]] = None,
 ) -> JudgmentChoiceResult:
     """同步本地判断层选择（BGE-M3 原型判别 → 启发式/兜底）。"""
@@ -387,6 +390,7 @@ def choose_sync(
         threshold=threshold,
         min_sim=min_sim,
         min_margin=min_margin,
+        temperature=temperature,
     )
     if local is not None and local.accepted:
         return local
@@ -430,6 +434,7 @@ async def _choose_local_bge_async(
     threshold: float,
     min_sim: float,
     min_margin: float,
+    temperature: Optional[float] = None,
 ) -> Optional[JudgmentChoiceResult]:
     """将本地 BGE-M3 同步推理隔离到工作线程，避免阻塞主异步事件循环。"""
     return await asyncio.to_thread(
@@ -440,6 +445,7 @@ async def _choose_local_bge_async(
         threshold=threshold,
         min_sim=min_sim,
         min_margin=min_margin,
+        temperature=temperature,
     )
 
 
@@ -451,6 +457,7 @@ async def choose(
     threshold: float = 0.60,
     min_sim: float = 0.42,
     min_margin: float = 0.04,
+    temperature: Optional[float] = None,
     llm_fallback: Optional[Callable[[str], Awaitable[tuple[str, str]]]] = None,
     heuristic_fallback: Optional[Callable[[str], str]] = None,
 ) -> JudgmentChoiceResult:
@@ -478,6 +485,7 @@ async def choose(
         threshold=threshold,
         min_sim=min_sim,
         min_margin=min_margin,
+        temperature=temperature,
     )
     if local_res is not None and local_res.accepted:
         return local_res

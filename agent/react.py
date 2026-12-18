@@ -665,6 +665,26 @@ class ReactAgent:
                     sources.append(Source(url=url, title=item.get("title", ""), snippet=item.get("snippet", "")))
         return final_text, sources
 
+    @staticmethod
+    def _extract_token_usage(messages: list[BaseMessage]) -> tuple[int, int]:
+        """汇总多步 ReAct 消息中真实 API 返回的 (prompt_tokens, completion_tokens)。"""
+        prompt_total = 0
+        completion_total = 0
+        for msg in messages:
+            if not isinstance(msg, AIMessage):
+                continue
+            usage = getattr(msg, "usage_metadata", None)
+            if isinstance(usage, dict) and (usage.get("input_tokens") or usage.get("output_tokens")):
+                prompt_total += int(usage.get("input_tokens") or 0)
+                completion_total += int(usage.get("output_tokens") or 0)
+                continue
+            resp_meta = getattr(msg, "response_metadata", None) or {}
+            tu = resp_meta.get("token_usage") or resp_meta.get("usage")
+            if isinstance(tu, dict):
+                prompt_total += int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
+                completion_total += int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+        return prompt_total, completion_total
+
     def _resolve_context(self, api_base, api_key, model_override):
         conn = resolve_llm_connection()
         api_cfg = get_api_config()
@@ -773,7 +793,8 @@ class ReactAgent:
             checked_text = validation.annotated_text if (validation.warnings or validation.deferred) else final_text
 
             elapsed_ms = (time.perf_counter() - start) * 1000
-            tokens_used = count_tokens(checked_text)
+            prompt_tokens, completion_tokens = self._extract_token_usage(messages)
+            tokens_used = (prompt_tokens + completion_tokens) or count_tokens(checked_text)
 
             reg = get_artifact_registry()
             active_skill = reg.get_active("skill", "equity-snapshot", agent_cfg.skill_version)
@@ -833,7 +854,8 @@ class ReactAgent:
             return GeneratedAnswer(
                 query=user_query, answer=checked_text, sources=sources,
                 confidence=validation.calibrated_confidence, is_fallback=False,
-                tokens_used=tokens_used, latency_ms=elapsed_ms,
+                tokens_used=tokens_used, prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens, latency_ms=elapsed_ms,
                 run_id=run_id, intent=intent,
                 confidence_level=validation.confidence_level,
                 red_line_triggered=validation.red_line_triggered,

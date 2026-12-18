@@ -18,6 +18,9 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from sqlalchemy import Column, Float, Integer, MetaData, String, Table, Text, select, text, update
+from sqlalchemy.exc import IntegrityError
+
 from config import PROJECT_ROOT
 from utils.calibration import (
     IsotonicCalibrator,
@@ -26,20 +29,47 @@ from utils.calibration import (
     compute_ece,
     recommend_deferral_threshold,
 )
+from utils.db import ensure_schema, get_db_engine, resolve_storage_dsn, run_with_sqlite_retry
 
 DEFAULT_QUEUE_PATH = PROJECT_ROOT / "data" / "review_queue.jsonl"
 _CONF_MAP = {"high": 0.90, "medium": 0.65, "low": 0.30}
 
+_REVIEW_METADATA = MetaData()
+_REVIEW_TABLE = Table(
+    "blind_review_items",
+    _REVIEW_METADATA,
+    Column("blind_id", String(64), primary_key=True),
+    Column("run_id", String(128), nullable=False, default="", index=True),
+    Column("version", Integer, nullable=False, default=1),
+    Column("created_at", Float, nullable=False, index=True),
+    Column("annotation_count", Integer, nullable=False, default=0, index=True),
+    Column("record_json", Text, nullable=False),
+)
+
 
 class BlindReviewQueue:
-    """JSONL 持久化的匿名双盲复核队列。"""
+    """持久化匿名双盲复核队列（支持 JSONL 与分布式 CAS 乐观锁 SQL 后端）。"""
 
-    def __init__(self, path: Optional[Path] = None):
+    def __init__(self, path: Optional[Path] = None, dsn: Optional[str] = None):
         self._path = Path(path) if path else DEFAULT_QUEUE_PATH
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._records: dict[str, dict] = {}
-        self._load()
+        self._dsn = resolve_storage_dsn(explicit_dsn=dsn, explicit_path=path)
+        self._engine = None
+        if self._dsn:
+            self._engine = get_db_engine(self._dsn)
+            ensure_schema(
+                self._engine,
+                "blind_review_items",
+                metadata=_REVIEW_METADATA,
+                extra_ddl=[
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_blind_review_nonempty_run_id "
+                    "ON blind_review_items (run_id) WHERE run_id <> ''"
+                ],
+            )
+        else:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._load()
 
     def _load(self) -> None:
         self._records = {}
@@ -63,6 +93,30 @@ class BlindReviewQueue:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         tmp.replace(self._path)
 
+    def _build_record(self, trace_dict: dict, draft_text: str, run_id: str) -> dict:
+        blind_id = f"BLIND-{uuid.uuid4().hex[:8].upper()}"
+        conf_tier = str(trace_dict.get("confidence_level") or "medium").lower()
+        raw_score = trace_dict.get("confidence_score")
+        if isinstance(raw_score, (int, float)) and 0.0 <= float(raw_score) <= 1.0:
+            raw_prob = float(raw_score)
+        else:
+            raw_prob = _CONF_MAP.get(conf_tier, 0.65)
+        return {
+            "blind_id": blind_id,
+            "run_id": run_id,
+            "intent": trace_dict.get("intent", "general"),
+            "query": trace_dict.get("query", ""),
+            "draft_text": draft_text or trace_dict.get("draft_text", ""),
+            "evidence_items": trace_dict.get("evidence_items", []),
+            "warnings": trace_dict.get("warnings", []),
+            "red_line_triggered": bool(trace_dict.get("red_line_triggered", False)),
+            "confidence_level": conf_tier,
+            "raw_prob": raw_prob,
+            "traceability_rate": float(trace_dict.get("traceability_rate", 1.0)),
+            "created_at": time.time(),
+            "annotations": [],
+        }
+
     def enqueue_from_trace(
         self,
         trace_dict: dict,
@@ -73,35 +127,51 @@ class BlindReviewQueue:
         严禁将 model / skill_version / prompt_version 暴露到队列条目中。
         """
         run_id = str(trace_dict.get("run_id") or "")
+        if self._engine is not None:
+            def _tx() -> dict:
+                assert self._engine is not None
+                if run_id:
+                    with self._engine.connect() as conn:
+                        existing_row = conn.execute(
+                            select(_REVIEW_TABLE.c.record_json).where(_REVIEW_TABLE.c.run_id == run_id).limit(1)
+                        ).first()
+                        if existing_row is not None:
+                            return self._strip_internal(json.loads(existing_row[0]))
+
+                record = self._build_record(trace_dict, draft_text, run_id)
+                try:
+                    with self._engine.begin() as conn:
+                        conn.execute(
+                            _REVIEW_TABLE.insert().values(
+                                blind_id=record["blind_id"],
+                                run_id=run_id,
+                                version=1,
+                                created_at=float(record["created_at"]),
+                                annotation_count=0,
+                                record_json=json.dumps(record, ensure_ascii=False),
+                            )
+                        )
+                    return self._strip_internal(record)
+                except IntegrityError:
+                    if run_id:
+                        with self._engine.connect() as conn:
+                            winner = conn.execute(
+                                select(_REVIEW_TABLE.c.record_json).where(_REVIEW_TABLE.c.run_id == run_id).limit(1)
+                            ).first()
+                            if winner is not None:
+                                return self._strip_internal(json.loads(winner[0]))
+                    raise
+
+            return run_with_sqlite_retry(_tx)
+
         with self._lock:
             self._load()
             for existing in self._records.values():
                 if run_id and existing.get("run_id") == run_id:
-                    return existing
+                    return self._strip_internal(existing)
 
-            blind_id = f"BLIND-{uuid.uuid4().hex[:8].upper()}"
-            conf_tier = str(trace_dict.get("confidence_level") or "medium").lower()
-            raw_score = trace_dict.get("confidence_score")
-            if isinstance(raw_score, (int, float)) and 0.0 <= float(raw_score) <= 1.0:
-                raw_prob = float(raw_score)
-            else:
-                raw_prob = _CONF_MAP.get(conf_tier, 0.65)
-            record = {
-                "blind_id": blind_id,
-                "run_id": run_id,
-                "intent": trace_dict.get("intent", "general"),
-                "query": trace_dict.get("query", ""),
-                "draft_text": draft_text or trace_dict.get("draft_text", ""),
-                "evidence_items": trace_dict.get("evidence_items", []),
-                "warnings": trace_dict.get("warnings", []),
-                "red_line_triggered": bool(trace_dict.get("red_line_triggered", False)),
-                "confidence_level": conf_tier,
-                "raw_prob": raw_prob,
-                "traceability_rate": float(trace_dict.get("traceability_rate", 1.0)),
-                "created_at": time.time(),
-                "annotations": [],
-            }
-            self._records[blind_id] = record
+            record = self._build_record(trace_dict, draft_text, run_id)
+            self._records[record["blind_id"]] = record
             self._flush()
             return self._strip_internal(record)
 
@@ -124,6 +194,19 @@ class BlindReviewQueue:
         }
 
     def list_queue(self, status: str = "pending", limit: int = 50) -> list[dict]:
+        if self._engine is not None:
+            def _query() -> list[dict]:
+                assert self._engine is not None
+                stmt = select(_REVIEW_TABLE.c.record_json)
+                if status == "pending":
+                    stmt = stmt.where(_REVIEW_TABLE.c.annotation_count == 0)
+                stmt = stmt.order_by(_REVIEW_TABLE.c.created_at.desc()).limit(max(1, int(limit)))
+                with self._engine.connect() as conn:
+                    rows = conn.execute(stmt).all()
+                return [self._strip_internal(json.loads(r[0])) for r in rows]
+
+            return run_with_sqlite_retry(_query)
+
         with self._lock:
             self._load()
             items = list(self._records.values())
@@ -142,32 +225,80 @@ class BlindReviewQueue:
         factual_grounded: bool = True,
         comment: str = "",
     ) -> Optional[dict]:
-        """提交一次盲测打分（支持多人重复标注同一个 blind_id 以计算 Kappa）。"""
+        """提交一次盲测打分（支持多人重复标注同一个 blind_id 以计算 Kappa，SQL 模式采用 CAS 乐观锁）。"""
         if usability not in ("adopt_direct", "minor_edit", "rewrite"):
             raise ValueError("usability 必须是 adopt_direct | minor_edit | rewrite")
+
+        ann = {
+            "reviewer_id": reviewer_id or "anon_reviewer",
+            "role": role or "analyst",
+            "usability": usability,
+            "red_line_breach": bool(red_line_breach),
+            "factual_grounded": bool(factual_grounded),
+            "comment": comment or "",
+            "reviewed_at": time.time(),
+        }
+
+        if self._engine is not None:
+            for attempt in range(32):
+                def _cas_once() -> tuple[bool, Optional[dict]]:
+                    assert self._engine is not None
+                    with self._engine.begin() as conn:
+                        row = conn.execute(
+                            select(_REVIEW_TABLE.c.version, _REVIEW_TABLE.c.record_json).where(
+                                _REVIEW_TABLE.c.blind_id == blind_id
+                            )
+                        ).first()
+                        if row is None:
+                            return True, None
+                        version = int(row[0])
+                        rec = json.loads(row[1])
+                        rec.setdefault("annotations", []).append(dict(ann))
+                        cnt = len(rec["annotations"])
+                        upd = conn.execute(
+                            update(_REVIEW_TABLE)
+                            .where(_REVIEW_TABLE.c.blind_id == blind_id)
+                            .where(_REVIEW_TABLE.c.version == version)
+                            .values(
+                                version=version + 1,
+                                annotation_count=cnt,
+                                record_json=json.dumps(rec, ensure_ascii=False),
+                            )
+                        )
+                        if upd.rowcount == 1:
+                            return True, self._strip_internal(rec)
+                        return False, None
+
+                done, res = run_with_sqlite_retry(_cas_once)
+                if done:
+                    return res
+                time.sleep(min(0.05, 0.002 * (attempt + 1)))
+
+            raise RuntimeError(f"BlindReviewQueue CAS 冲突重试超限: blind_id={blind_id}")
+
         with self._lock:
             self._load()
             rec = self._records.get(blind_id)
             if rec is None:
                 return None
-            ann = {
-                "reviewer_id": reviewer_id or "anon_reviewer",
-                "role": role or "analyst",
-                "usability": usability,
-                "red_line_breach": bool(red_line_breach),
-                "factual_grounded": bool(factual_grounded),
-                "comment": comment or "",
-                "reviewed_at": time.time(),
-            }
             rec.setdefault("annotations", []).append(ann)
             self._flush()
             return self._strip_internal(rec)
 
     def get_calibration_report(self) -> dict:
         """汇总真实盲测打分、可用率、Cohen's Kappa 与 PAVA 保序校准效果。"""
-        with self._lock:
-            self._load()
-            records = list(self._records.values())
+        if self._engine is not None:
+            def _load_sql() -> list[dict]:
+                assert self._engine is not None
+                with self._engine.connect() as conn:
+                    rows = conn.execute(select(_REVIEW_TABLE.c.record_json)).all()
+                return [json.loads(r[0]) for r in rows]
+
+            records = run_with_sqlite_retry(_load_sql)
+        else:
+            with self._lock:
+                self._load()
+                records = list(self._records.values())
 
         annotated = [r for r in records if r.get("annotations")]
         probs: list[float] = []

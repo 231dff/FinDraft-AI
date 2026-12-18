@@ -55,6 +55,11 @@ opentelemetry-exporter-otlp-proto-http
 opentelemetry-instrumentation-fastapi
 opentelemetry-instrumentation-httpx
 
+# ==================== 分布式存储与 pgvector (第 2 梯队) ====================
+sqlalchemy>=2.0.0
+psycopg[binary]>=3.2.0
+pgvector>=0.3.0
+
 # ==================== MCP (强制使用 v2 版本) ====================
 # 必须显式声明 >=2.0.0，确保 mcp_server.py 能导入 MCPServer
 mcp>=2.0.0

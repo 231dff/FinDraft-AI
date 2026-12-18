@@ -18,13 +18,39 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Callable, Literal, Optional
+
+from sqlalchemy import Column, Float, Integer, MetaData, String, Table, Text, select, update
+from sqlalchemy.exc import IntegrityError
 
 from config import PROJECT_ROOT
 from memory.sanitize import sanitize_memory_text
 from utils.audit_chain import AuditChain, get_audit_chain
+from utils.db import ensure_schema, get_db_engine, resolve_storage_dsn, run_with_sqlite_retry
 
 DecidedBy = Literal["human"]
+
+_FACT_METADATA = MetaData()
+_FACT_STATE_TABLE = Table(
+    "memory_user_state",
+    _FACT_METADATA,
+    Column("user_id", String(128), primary_key=True),
+    Column("version", Integer, nullable=False, default=1),
+    Column("state_json", Text, nullable=False),
+    Column("updated_at", Float, nullable=False),
+)
+
+
+def _empty_user_state(now: Optional[float] = None) -> dict:
+    ts = time.time() if now is None else now
+    return {
+        "created_at": ts,
+        "updated_at": ts,
+        "facts": {},
+        "candidates": {},
+        "delete_proposals": {},
+        "tombstones": {},
+    }
 
 
 def _safe_user_id(user_id: str) -> str:
@@ -60,7 +86,7 @@ def _make_tombstone_id(proposal_id: str, key: str) -> str:
 
 class FactStore:
     """
-    按 user_id 隔离的长期事实存储（线程安全、原子落盘、人工准入状态机 + Tombstone 可恢复）。
+    按 user_id 隔离的长期事实存储（线程安全、原子落盘 / CAS 乐观锁分布式后端、人工准入状态机 + Tombstone 可恢复）。
     """
 
     def __init__(
@@ -68,13 +94,20 @@ class FactStore:
         persist_dir: Optional[Path] = None,
         audit_chain: Optional[AuditChain] = None,
         tombstone_retention_days: int = 30,
+        dsn: Optional[str] = None,
     ):
         self.persist_dir = str(persist_dir or PROJECT_ROOT / "data" / "memory" / "facts")
         self._audit_chain = audit_chain
         self._tombstone_retention_days = max(1, int(tombstone_retention_days))
         self._users: dict[str, dict] = {}
         self._lock = threading.Lock()
-        self._load_all()
+        self._dsn = resolve_storage_dsn(explicit_dsn=dsn, explicit_path=persist_dir)
+        self._engine = None
+        if self._dsn:
+            self._engine = get_db_engine(self._dsn)
+            ensure_schema(self._engine, "memory_user_state", metadata=_FACT_METADATA)
+        else:
+            self._load_all()
 
     # ── 持久化与审计 ──
     def _path(self, user_id: str) -> Path:
@@ -145,6 +178,136 @@ class FactStore:
             rec.setdefault("tombstones", {})
         return self._users[user_id]
 
+    def _normalize_rec(self, data: dict) -> dict:
+        now = time.time()
+        return {
+            "created_at": data.get("created_at", now),
+            "updated_at": data.get("updated_at", now),
+            "facts": dict(data.get("facts") or {}),
+            "candidates": dict(data.get("candidates") or {}),
+            "delete_proposals": dict(data.get("delete_proposals") or {}),
+            "tombstones": dict(data.get("tombstones") or {}),
+        }
+
+    def _read_user(self, user_id: str) -> Optional[dict]:
+        if self._engine is None:
+            with self._lock:
+                rec = self._users.get(user_id)
+                return self._normalize_rec(rec) if rec is not None else None
+
+        def _query() -> Optional[dict]:
+            assert self._engine is not None
+            with self._engine.connect() as conn:
+                row = conn.execute(
+                    select(_FACT_STATE_TABLE.c.state_json).where(_FACT_STATE_TABLE.c.user_id == user_id)
+                ).first()
+                if row is None:
+                    return None
+                return self._normalize_rec(json.loads(row[0]))
+
+        return run_with_sqlite_retry(_query)
+
+    def _mutate_user(
+        self,
+        user_id: str,
+        mutator: Callable[[dict, bool], tuple[bool, Any, Optional[tuple[str, str, dict]]]],
+    ) -> Any:
+        """
+        对单用户状态执行原子变更：
+        - JSON 模式：进程内 Lock + 原子文件替换；
+        - SQL 模式：基于 ``version`` 列的无锁乐观并发控制（CAS），冲突自动基于最新状态重试，
+          仅当提交成功后才追加只追加审计日志。
+        """
+        audit_info: Optional[tuple[str, str, dict]] = None
+        result: Any = None
+
+        if self._engine is None:
+            with self._lock:
+                existed = user_id in self._users
+                rec = self._normalize_rec(self._users[user_id]) if existed else _empty_user_state()
+                changed, result, audit_info = mutator(rec, existed)
+                if changed:
+                    self._users[user_id] = rec
+                    self._save(user_id)
+            if audit_info is not None:
+                self._audit(*audit_info)
+            return result
+
+        max_cas_attempts = 32
+        for attempt in range(max_cas_attempts):
+            cas_won = False
+
+            def _cas_once() -> tuple[bool, Any, Optional[tuple[str, str, dict]], bool]:
+                assert self._engine is not None
+                try:
+                    with self._engine.begin() as conn:
+                        row = conn.execute(
+                            select(_FACT_STATE_TABLE.c.version, _FACT_STATE_TABLE.c.state_json).where(
+                                _FACT_STATE_TABLE.c.user_id == user_id
+                            )
+                        ).first()
+                        if row is None:
+                            existed = False
+                            version = 0
+                            rec = _empty_user_state()
+                        else:
+                            existed = True
+                            version = int(row[0])
+                            rec = self._normalize_rec(json.loads(row[1]))
+
+                        changed, res, a_info = mutator(rec, existed)
+                        if not changed:
+                            return True, res, a_info, False
+
+                        payload_str = json.dumps(
+                            {
+                                "user_id": user_id,
+                                "created_at": rec.get("created_at", time.time()),
+                                "updated_at": rec.get("updated_at", time.time()),
+                                "facts": rec.get("facts", {}),
+                                "candidates": rec.get("candidates", {}),
+                                "delete_proposals": rec.get("delete_proposals", {}),
+                                "tombstones": rec.get("tombstones", {}),
+                            },
+                            ensure_ascii=False,
+                        )
+                        now_ts = float(rec.get("updated_at", time.time()))
+                        if not existed:
+                            conn.execute(
+                                _FACT_STATE_TABLE.insert().values(
+                                    user_id=user_id,
+                                    version=1,
+                                    state_json=payload_str,
+                                    updated_at=now_ts,
+                                )
+                            )
+                            return True, res, a_info, True
+
+                        upd = conn.execute(
+                            update(_FACT_STATE_TABLE)
+                            .where(_FACT_STATE_TABLE.c.user_id == user_id)
+                            .where(_FACT_STATE_TABLE.c.version == version)
+                            .values(
+                                version=version + 1,
+                                state_json=payload_str,
+                                updated_at=now_ts,
+                            )
+                        )
+                        if upd.rowcount == 1:
+                            return True, res, a_info, True
+                        return False, None, None, False
+                except IntegrityError:
+                    return False, None, None, False
+
+            cas_won, result, audit_info, _did_write = run_with_sqlite_retry(_cas_once)
+            if cas_won:
+                if audit_info is not None:
+                    self._audit(*audit_info)
+                return result
+            time.sleep(min(0.05, 0.002 * (attempt + 1)))
+
+        raise RuntimeError(f"FactStore CAS 冲突重试超限: user_id={user_id}")
+
     # ── 候选写路径 (C -> 人工批准 -> M) ──
     def propose_candidates(
         self,
@@ -159,10 +322,9 @@ class FactStore:
         if not user_id or not facts:
             return []
 
-        now = time.time()
-        proposed: list[dict] = []
-        with self._lock:
-            rec = self._get_or_create(user_id)
+        def _mutator(rec: dict, _existed: bool) -> tuple[bool, list[dict], None]:
+            now = time.time()
+            proposed: list[dict] = []
             changed = False
             for f in facts:
                 key = (f.get("key") or "").strip()
@@ -190,19 +352,19 @@ class FactStore:
                 changed = True
             if changed:
                 rec["updated_at"] = now
-                self._save(user_id)
-        return proposed
+            return changed, proposed, None
+
+        return self._mutate_user(user_id, _mutator)
 
     def list_candidates(self, user_id: str, status: Optional[str] = "pending") -> list[dict]:
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return []
-            items = list(rec.get("candidates", {}).values())
-            if status is not None:
-                items = [c for c in items if c.get("status") == status]
-            items.sort(key=lambda c: (-float(c.get("created_at", 0.0)), str(c.get("candidate_id", ""))))
-            return [dict(c) for c in items]
+        rec = self._read_user(user_id)
+        if not rec:
+            return []
+        items = list(rec.get("candidates", {}).values())
+        if status is not None:
+            items = [c for c in items if c.get("status") == status]
+        items.sort(key=lambda c: (-float(c.get("created_at", 0.0)), str(c.get("candidate_id", ""))))
+        return [dict(c) for c in items]
 
     def approve_candidate(
         self,
@@ -213,15 +375,15 @@ class FactStore:
     ) -> Optional[dict]:
         """INV-1: 仅在人工确认后才允许由 C 转入 M，并写只追加审计日志。"""
         reply = _require_human_decision(decided_by, human_reply)
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return None
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], Optional[tuple[str, str, dict]]]:
+            if not existed:
+                return False, None, None
             cand = rec.get("candidates", {}).get(candidate_id)
             if cand is None:
-                return None
+                return False, None, None
             if cand.get("status") == "confirmed":
-                return dict(cand)
+                return False, dict(cand), None
 
             now = time.time()
             rec["facts"][cand["key"]] = {
@@ -234,14 +396,15 @@ class FactStore:
             cand["human_reply"] = reply
             cand["decided_at"] = now
             rec["updated_at"] = now
-            self._save(user_id)
-            self._audit(
+            audit = (
                 "memory_candidate_approved",
                 user_id,
                 candidate_id,
                 {"key": cand["key"], "value": cand["value"], "human_reply": reply, "decided_by": decided_by},
             )
-            return dict(cand)
+            return True, dict(cand), audit
+
+        return self._mutate_user(user_id, _mutator)
 
     def reject_candidate(
         self,
@@ -251,15 +414,15 @@ class FactStore:
         decided_by: DecidedBy = "human",
     ) -> Optional[dict]:
         reply = _require_human_decision(decided_by, human_reply)
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return None
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], Optional[tuple[str, str, dict]]]:
+            if not existed:
+                return False, None, None
             cand = rec.get("candidates", {}).get(candidate_id)
             if cand is None:
-                return None
+                return False, None, None
             if cand.get("status") == "rejected":
-                return dict(cand)
+                return False, dict(cand), None
 
             now = time.time()
             cand["status"] = "rejected"
@@ -267,14 +430,15 @@ class FactStore:
             cand["human_reply"] = reply
             cand["decided_at"] = now
             rec["updated_at"] = now
-            self._save(user_id)
-            self._audit(
+            audit = (
                 "memory_candidate_rejected",
                 user_id,
                 candidate_id,
                 {"key": cand["key"], "value": cand["value"], "human_reply": reply, "decided_by": decided_by},
             )
-            return dict(cand)
+            return True, dict(cand), audit
+
+        return self._mutate_user(user_id, _mutator)
 
     # ── 兼容直接写入（供非门控测试或人工显式写入使用） ──
     def upsert(self, user_id: str, facts: list[dict]) -> int:
@@ -286,8 +450,8 @@ class FactStore:
         - 新置信度 >= 旧置信度 → 覆盖
         - 新置信度 < 旧置信度 → 保留旧值（防止低置信度漂移覆盖高置信度）
         """
-        with self._lock:
-            rec = self._get_or_create(user_id)
+
+        def _mutator(rec: dict, _existed: bool) -> tuple[bool, int, None]:
             changed = False
             for f in facts:
                 key = (f.get("key") or "").strip()
@@ -308,25 +472,25 @@ class FactStore:
                 changed = True
             if changed:
                 rec["updated_at"] = time.time()
-                self._save(user_id)
-            return len(rec["facts"])
+            return changed, len(rec["facts"]), None
+
+        return self._mutate_user(user_id, _mutator)
 
     # ── 读取与确定性渲染（INV-4 & INV-7） ──
     def get_facts(self, user_id: str) -> list[dict]:
         """返回该用户的全部正式记忆列表（含 key/value/confidence/updated_at）。"""
-        with self._lock:
-            rec = self._users.get(user_id)
-            if rec is None:
-                return []
-            return [
-                {
-                    "key": k,
-                    "value": v.get("value", ""),
-                    "confidence": v.get("confidence", 0.0),
-                    "updated_at": v.get("updated_at", 0.0),
-                }
-                for k, v in rec.get("facts", {}).items()
-            ]
+        rec = self._read_user(user_id)
+        if rec is None:
+            return []
+        return [
+            {
+                "key": k,
+                "value": v.get("value", ""),
+                "confidence": v.get("confidence", 0.0),
+                "updated_at": v.get("updated_at", 0.0),
+            }
+            for k, v in rec.get("facts", {}).items()
+        ]
 
     def render(self, user_id: str, max_facts: int = 20, max_bytes: int = 25600) -> str:
         """
@@ -359,9 +523,8 @@ class FactStore:
         return "\n".join(lines)
 
     def count(self, user_id: str) -> int:
-        with self._lock:
-            rec = self._users.get(user_id)
-            return len(rec.get("facts", {})) if rec else 0
+        rec = self._read_user(user_id)
+        return len(rec.get("facts", {})) if rec else 0
 
     # ── 对称删除与 Tombstone 恢复 (INV-2 / INV-5 / INV-6) ──
     def nominate_delete(self, user_id: str, key: str, reason: str = "") -> Optional[dict]:
@@ -369,16 +532,14 @@ class FactStore:
         clean_key = (key or "").strip()
         if not user_id or not clean_key:
             return None
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec or clean_key not in rec.get("facts", {}):
-                return None
 
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], None]:
+            if not existed or clean_key not in rec.get("facts", {}):
+                return False, None, None
             pid = _make_proposal_id(user_id, clean_key)
             existing = rec["delete_proposals"].get(pid)
             if existing is not None and existing.get("status") == "pending":
-                return dict(existing)
-
+                return False, dict(existing), None
             now = time.time()
             prop = {
                 "proposal_id": pid,
@@ -390,19 +551,19 @@ class FactStore:
             }
             rec["delete_proposals"][pid] = prop
             rec["updated_at"] = now
-            self._save(user_id)
-            return dict(prop)
+            return True, dict(prop), None
+
+        return self._mutate_user(user_id, _mutator)
 
     def list_delete_proposals(self, user_id: str, status: Optional[str] = "pending") -> list[dict]:
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return []
-            items = list(rec.get("delete_proposals", {}).values())
-            if status is not None:
-                items = [p for p in items if p.get("status") == status]
-            items.sort(key=lambda p: (-float(p.get("created_at", 0.0)), str(p.get("proposal_id", ""))))
-            return [dict(p) for p in items]
+        rec = self._read_user(user_id)
+        if not rec:
+            return []
+        items = list(rec.get("delete_proposals", {}).values())
+        if status is not None:
+            items = [p for p in items if p.get("status") == status]
+        items.sort(key=lambda p: (-float(p.get("created_at", 0.0)), str(p.get("proposal_id", ""))))
+        return [dict(p) for p in items]
 
     def approve_delete(
         self,
@@ -413,20 +574,20 @@ class FactStore:
     ) -> Optional[dict]:
         """INV-2/5/6: tombstone(m) -> delete(m) -> 原子落盘 -> 写审计链。"""
         reply = _require_human_decision(decided_by, human_reply)
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return None
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], Optional[tuple[str, str, dict]]]:
+            if not existed:
+                return False, None, None
             prop = rec.get("delete_proposals", {}).get(proposal_id)
             if prop is None:
-                return None
+                return False, None, None
             if prop.get("status") == "approved":
-                return dict(prop)
+                return False, dict(prop), None
 
             key = prop["key"]
             fact_rec = rec.get("facts", {}).get(key)
             if fact_rec is None:
-                return None
+                return False, None, None
 
             now = time.time()
             tid = _make_tombstone_id(proposal_id, key)
@@ -454,14 +615,15 @@ class FactStore:
             prop["human_reply"] = reply
             prop["decided_at"] = now
             rec["updated_at"] = now
-            self._save(user_id)
-            self._audit(
+            audit = (
                 "memory_delete_approved",
                 user_id,
                 proposal_id,
                 {"key": key, "tombstone_id": tid, "human_reply": reply, "decided_by": decided_by},
             )
-            return dict(prop)
+            return True, dict(prop), audit
+
+        return self._mutate_user(user_id, _mutator)
 
     def reject_delete(
         self,
@@ -471,15 +633,15 @@ class FactStore:
         decided_by: DecidedBy = "human",
     ) -> Optional[dict]:
         reply = _require_human_decision(decided_by, human_reply)
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return None
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], Optional[tuple[str, str, dict]]]:
+            if not existed:
+                return False, None, None
             prop = rec.get("delete_proposals", {}).get(proposal_id)
             if prop is None:
-                return None
+                return False, None, None
             if prop.get("status") == "rejected":
-                return dict(prop)
+                return False, dict(prop), None
 
             now = time.time()
             prop["status"] = "rejected"
@@ -487,25 +649,25 @@ class FactStore:
             prop["human_reply"] = reply
             prop["decided_at"] = now
             rec["updated_at"] = now
-            self._save(user_id)
-            self._audit(
+            audit = (
                 "memory_delete_rejected",
                 user_id,
                 proposal_id,
                 {"key": prop["key"], "human_reply": reply, "decided_by": decided_by},
             )
-            return dict(prop)
+            return True, dict(prop), audit
+
+        return self._mutate_user(user_id, _mutator)
 
     def list_tombstones(self, user_id: str, include_restored: bool = False) -> list[dict]:
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return []
-            items = list(rec.get("tombstones", {}).values())
-            if not include_restored:
-                items = [t for t in items if not t.get("restored", False)]
-            items.sort(key=lambda t: (-float(t.get("deleted_at", 0.0)), str(t.get("tombstone_id", ""))))
-            return [dict(t) for t in items]
+        rec = self._read_user(user_id)
+        if not rec:
+            return []
+        items = list(rec.get("tombstones", {}).values())
+        if not include_restored:
+            items = [t for t in items if not t.get("restored", False)]
+        items.sort(key=lambda t: (-float(t.get("deleted_at", 0.0)), str(t.get("tombstone_id", ""))))
+        return [dict(t) for t in items]
 
     def restore_tombstone(
         self,
@@ -516,15 +678,15 @@ class FactStore:
     ) -> Optional[dict]:
         """INV-6: 留存窗口内从 Tombstone 逐字段恢复记忆，并记录审计事件。"""
         reply = _require_human_decision(decided_by, human_reply)
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec:
-                return None
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, Optional[dict], Optional[tuple[str, str, dict]]]:
+            if not existed:
+                return False, None, None
             tomb = rec.get("tombstones", {}).get(tombstone_id)
             if tomb is None:
-                return None
+                return False, None, None
             if tomb.get("restored"):
-                return dict(tomb)
+                return False, dict(tomb), None
 
             now = time.time()
             if now > float(tomb.get("expires_at", 0.0)):
@@ -542,22 +704,23 @@ class FactStore:
             tomb["restore_decided_by"] = decided_by
             tomb["restore_human_reply"] = reply
             rec["updated_at"] = now
-            self._save(user_id)
-            self._audit(
+            audit = (
                 "memory_restored",
                 user_id,
                 tombstone_id,
                 {"key": key, "value": snapshot["value"], "human_reply": reply, "decided_by": decided_by},
             )
-            return dict(tomb)
+            return True, dict(tomb), audit
+
+        return self._mutate_user(user_id, _mutator)
 
     # ── 兼容直接删除接口（内部仍留 tombstone 兜底可恢复） ──
     def delete(self, user_id: str, key: str) -> bool:
         """删除单条事实（保留 tombstone 备份），返回是否删除成功。"""
-        with self._lock:
-            rec = self._users.get(user_id)
-            if not rec or key not in rec.get("facts", {}):
-                return False
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, bool, None]:
+            if not existed or key not in rec.get("facts", {}):
+                return False, False, None
             fact_rec = rec["facts"][key]
             now = time.time()
             tid = _make_tombstone_id(f"legacy:{now}", key)
@@ -578,35 +741,39 @@ class FactStore:
             }
             del rec["facts"][key]
             rec["updated_at"] = now
-            self._save(user_id)
-            return True
+            return True, True, None
+
+        return bool(self._mutate_user(user_id, _mutator))
 
     def clear_user(self, user_id: str) -> None:
         """清空该用户全部正式事实（保留用户记录与历史 tombstone）。"""
-        with self._lock:
-            rec = self._users.get(user_id)
-            if rec:
-                now = time.time()
-                for key, fact_rec in list(rec.get("facts", {}).items()):
-                    tid = _make_tombstone_id(f"clear:{now}", key)
-                    rec.setdefault("tombstones", {})[tid] = {
-                        "tombstone_id": tid,
-                        "proposal_id": "legacy_clear",
-                        "key": key,
-                        "record": {
-                            "value": fact_rec.get("value", ""),
-                            "confidence": float(fact_rec.get("confidence", 0.0)),
-                            "updated_at": float(fact_rec.get("updated_at", now)),
-                        },
-                        "deleted_at": now,
-                        "expires_at": now + self._tombstone_retention_days * 86400.0,
-                        "restored": False,
-                        "decided_by": "human",
-                        "human_reply": "legacy_clear_api",
-                    }
-                rec["facts"] = {}
-                rec["updated_at"] = now
-                self._save(user_id)
+
+        def _mutator(rec: dict, existed: bool) -> tuple[bool, None, None]:
+            if not existed:
+                return False, None, None
+            now = time.time()
+            for key, fact_rec in list(rec.get("facts", {}).items()):
+                tid = _make_tombstone_id(f"clear:{now}", key)
+                rec.setdefault("tombstones", {})[tid] = {
+                    "tombstone_id": tid,
+                    "proposal_id": "legacy_clear",
+                    "key": key,
+                    "record": {
+                        "value": fact_rec.get("value", ""),
+                        "confidence": float(fact_rec.get("confidence", 0.0)),
+                        "updated_at": float(fact_rec.get("updated_at", now)),
+                    },
+                    "deleted_at": now,
+                    "expires_at": now + self._tombstone_retention_days * 86400.0,
+                    "restored": False,
+                    "decided_by": "human",
+                    "human_reply": "legacy_clear_api",
+                }
+            rec["facts"] = {}
+            rec["updated_at"] = now
+            return True, None, None
+
+        self._mutate_user(user_id, _mutator)
 
 
 # 全局单例

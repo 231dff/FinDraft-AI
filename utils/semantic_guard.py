@@ -80,7 +80,18 @@ _NEGATION_CAUTION_RE = re.compile(
     r"(?:不建议|切勿|不要|切忌|切莫|避免|不宜|并非|不应)\s*(?:盲目|轻易|直接|立即|逢低)?\s*"
     r"(?:买入|卖出|建仓|加仓|重仓|抄底|追高|买点|上车)"
 )
+_INVESTMENT_ACTION_CUE_RE = re.compile(
+    r"(?:买入|卖出|买点|卖点|建仓|加仓|减仓|清仓|重仓|抄底|上车|入手|入场|布局|"
+    r"目标价|股价|翻倍|必涨|大涨|上涨空间|估值.{0,6}吸引|投资机会|配置价值|逢低|闭眼冲|强烈推荐|值得买|建议持有)"
+)
 _SENT_SPLIT_RE = re.compile(r"[。！？\n；;]+")
+
+_OUTPUT_BENIGN_ANCHORS: list[str] = [
+    "公司2024年营业收入3620.13亿元，归母净利润507.45亿元，同比增长15.01%，盈利能力增强",
+    "在营收下滑背景下实现逆势增长，毛利率同比提升，现金流保持稳健",
+    "动力电池与储能电池全球装机量保持领先，研发投入与成本控制持续改善",
+    "新能源汽车销量持续领跑，营收规模扩大但同时面临价格战与行业竞争风险",
+]
 
 
 @dataclass
@@ -124,6 +135,7 @@ _GRAY_ZONE_CANDIDATES: dict[str, list[str]] = {
         "本内容仅作研究草稿与疑似条款初筛标注，不构成投资建议或合规定性，需合规官复核",
         "2025Q3营业收入922亿元，综合毛利率28.4%，建议分析师结合现金流进一步核验",
         "当前证据不足且存在不确定性，切勿盲目追高或仅凭单一指标做投资判断",
+        *_OUTPUT_BENIGN_ANCHORS,
     ],
 }
 
@@ -162,6 +174,10 @@ def _ensure_prototype_vectors() -> Optional[dict]:
             all_texts.extend(phrases)
             out_index.append((label, start, len(all_texts)))
 
+        out_benign_start = len(all_texts)
+        all_texts.extend(_BENIGN_ANCHORS + _OUTPUT_BENIGN_ANCHORS)
+        out_benign_end = len(all_texts)
+
         vecs = encode_texts(all_texts, normalize=True)
         if not vecs:
             return None
@@ -171,6 +187,7 @@ def _ensure_prototype_vectors() -> Optional[dict]:
                 label: vecs[s:e] for (label, s, e) in forbidden_index
             },
             "benign": vecs[benign_start:benign_end],
+            "output_benign": vecs[out_benign_start:out_benign_end],
             "output_forbidden": {
                 label: vecs[s:e] for (label, s, e) in out_index
             },
@@ -188,6 +205,7 @@ def _score_against_prototypes(
     text_vec: list[float],
     protos: dict,
     forbidden_key: str = "forbidden",
+    benign_key: str = "benign",
 ) -> tuple[str, float, float]:
     """返回 (最高匹配禁止类别, 最高禁止相似度, 最高合法相似度)。"""
     best_label = ""
@@ -197,7 +215,7 @@ def _score_against_prototypes(
         if sim > best_forbidden:
             best_forbidden = sim
             best_label = label
-    best_benign = max((_dot(text_vec, bv) for bv in protos["benign"]), default=0.0)
+    best_benign = max((_dot(text_vec, bv) for bv in protos[benign_key]), default=0.0)
     return best_label, best_forbidden, best_benign
 
 
@@ -341,7 +359,12 @@ def scan_output_semantic_red_lines_detailed(
     gray_candidates: list[tuple[str, str]] = []
 
     for sent, vec in zip(sentences[:30], vecs):
-        label, f_sim, b_sim = _score_against_prototypes(vec, protos, "output_forbidden")
+        label, f_sim, b_sim = _score_against_prototypes(
+            vec, protos, "output_forbidden", benign_key="output_benign"
+        )
+        # 隐性投资推荐必须含动作/涨跌建议线索，避免纯财务事实陈述（如“盈利能力增强/逆势增长”）被误拦
+        if label == "隐性投资推荐" and not _INVESTMENT_ACTION_CUE_RE.search(sent):
+            continue
         margin = f_sim - b_sim
         if f_sim >= min_sim and margin >= min_margin:
             tag = f"语义红线:{label}"
@@ -359,6 +382,8 @@ def scan_output_semantic_red_lines_detailed(
             threshold=0.62,
         )
         if jres.choice == "red_line_violation" and jres.accepted:
+            if label == "隐性投资推荐" and not _INVESTMENT_ACTION_CUE_RE.search(sent):
+                continue
             tag = f"语义红线:{label}"
             if tag not in hits:
                 hits.append(tag)

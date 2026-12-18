@@ -326,23 +326,39 @@ _METRIC_KEYWORD_PAIRS = sorted(
 )
 _METRIC_KW_RE = re.compile(
     "(?P<kw>" + "|".join(re.escape(kw) for kw, _, _ in _METRIC_KEYWORD_PAIRS) + ")"
-    r"[^\n。；;，,|]{0,12}?"
+    r"(?P<between>[^\n。；;，,|]{0,12}?)"
     r"(?P<num>\d+(?:\.\d+)?)"
+    r"(?P<unit>\s*(?:%|个百分点|百分点|倍|亿元|万元|亿美元|万美元|元)?)"
 )
 _KW_TO_META = {kw: (key, label) for kw, key, label in _METRIC_KEYWORD_PAIRS}
+_METRIC_CHANGE_MODIFIERS = (
+    "同比", "环比", "增长", "增速", "增幅", "提升", "下降", "下滑",
+    "减少", "上升", "变动", "突破", "超过", "高出", "低于", "多出",
+    "差额", "相差", "差距",
+)
+_AMOUNT_METRIC_KEYS = frozenset({"revenue", "net_profit", "rd_expense", "operating_cashflow", "overdue_debt"})
+_FOUNDING_HISTORY_RE = re.compile(r"(?:成立于|创立于|上市于|自)\s*20\d{2}")
 
 
 def _extract_metric_bindings(text: str) -> list[tuple[str, str, str]]:
-    """从文本中提取邻近的 (metric_key, metric_label, normalized_num) 绑定关系。"""
+    """从文本中提取邻近的 (metric_key, metric_label, normalized_num) 绑定关系（自动过滤同比增幅/概数/倍数）。"""
     clean = (text or "").replace(",", "").replace("，", "")
     bindings: list[tuple[str, str, str]] = []
     for m in _METRIC_KW_RE.finditer(clean):
         kw = m.group("kw")
+        between = m.group("between") or ""
         raw_num = m.group("num")
+        unit = (m.group("unit") or "").strip()
         if raw_num.startswith("20") and len(raw_num) == 4:
             continue
-        norm = _normalize_num_token(raw_num)
+        if any(mod in between for mod in _METRIC_CHANGE_MODIFIERS):
+            continue
+        if unit in ("倍", "个百分点", "百分点"):
+            continue
         key, label = _KW_TO_META[kw]
+        if key in _AMOUNT_METRIC_KEYS and unit == "%":
+            continue
+        norm = _normalize_num_token(raw_num)
         bindings.append((key, label, norm))
     return bindings
 
@@ -409,14 +425,21 @@ def _verify_cited_claims(
         clean_line = _CITATION_RE.sub("", line).strip(" -*|\t")
         if len(clean_line) < 6:
             continue
-        claim_period = extract_period_hint(clean_line, default="")
+        if _FOUNDING_HISTORY_RE.search(clean_line):
+            claim_period = ""
+        else:
+            claim_period = extract_period_hint(clean_line, default="")
         ev_periods = [it.period for it in valid_items if it.period and it.period != "未披露"]
         ev_quotes = "\n".join(it.quote for it in valid_items if it.quote)
+        if claim_period and (claim_period in ev_periods or claim_period in ev_quotes):
+            matched_ev_period = claim_period
+        else:
+            matched_ev_period = ev_periods[0] if ev_periods else ""
         claim_items.append((
             clean_line,
             ev_quotes,
             claim_period,
-            ev_periods[0] if ev_periods else "",
+            matched_ev_period,
             [it.id for it in valid_items],
         ))
 
@@ -578,11 +601,11 @@ def validate_draft(
             + 0.20 * claim_support_ratio
             + 0.10 * (1.0 if pool else 0.0)
         )
-        raw_score -= 0.25 * len(period_mismatches)
-        raw_score -= 0.30 * len(metric_mismatches)
-        raw_score -= 0.15 * len(unverified_numbers)
+        raw_score -= min(0.40, 0.25 * len(period_mismatches))
+        raw_score -= min(0.45, 0.30 * len(metric_mismatches))
+        raw_score -= min(0.30, 0.12 * len(unverified_numbers))
         unsupported_cnt = sum(1 for c in claim_verifications if c.get("verdict") == "unsupported")
-        raw_score -= 0.15 * unsupported_cnt
+        raw_score -= min(0.30, 0.12 * unsupported_cnt)
         raw_score = max(0.05, min(0.95, raw_score))
 
     confidence_score = round(float(raw_score), 4)
@@ -658,14 +681,29 @@ def validate_draft(
         )
 
     if deferred:
-        dims_md = "\n".join(f"- {d}" for d in missing_dimensions) if missing_dimensions else "- 核心事实与当期信源"
-        annotated = (
-            "## ⚠️ 上下文不足，建议人工介入（结构化拒答）\n\n"
-            f"**触发原因**：{deferral_reason}\n\n"
-            f"**缺失证据维度**：\n{dims_md}\n\n"
-            "---\n"
-            "本内容已触发风险校准延迟策略，需分析师/合规官补充信源后复核，不构成投资建议或合规定性。"
+        has_rich_verified_evidence = (
+            bool(pool)
+            and len(pool) >= deferral_min_dimensions
+            and traceability_rate == 1.0
+            and not red_line_triggered
+            and not missing_ids
+            and any(c.get("verdict") == "supported" for c in claim_verifications)
         )
+        dims_md = "\n".join(f"- {d}" for d in missing_dimensions) if missing_dimensions else "- 核心事实与当期信源"
+        if has_rich_verified_evidence:
+            annotated = (
+                "## ⚠️ 部分指标待复核，建议人工介入（研究草稿）\n\n"
+                f"> **风险提示**：{deferral_reason} 已保留主草稿并附核验批注，请分析师复核标注项后使用。\n\n"
+                + annotated
+            )
+        else:
+            annotated = (
+                "## ⚠️ 上下文不足，建议人工介入（结构化拒答）\n\n"
+                f"**触发原因**：{deferral_reason}\n\n"
+                f"**缺失证据维度**：\n{dims_md}\n\n"
+                "---\n"
+                "本内容已触发风险校准延迟策略，需分析师/合规官补充信源后复核，不构成投资建议或合规定性。"
+            )
 
     passed = (not red_line_triggered) and (not missing_ids)
     return ValidationResult(

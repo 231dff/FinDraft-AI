@@ -27,7 +27,23 @@ from utils.evidence_validator import (
     record_tool_trace,
     reset_evidence_workspace,
 )
-from config import get_api_config
+from config import get_agent_config, get_api_config
+
+
+def _trim_chunk_text(text: str, max_chars: int) -> str:
+    """折叠多余空白并在句子/换行边界处裁剪检索片段，避免 Prompt 上下文膨胀同时保留完整数字。"""
+    cleaned = re.sub(r"\n{3,}", "\n\n", (text or "").strip())
+    if max_chars <= 0 or len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    best_cut = -1
+    for sep in ("。", "；", "\n", "！", "？", ". "):
+        pos = window.rfind(sep)
+        if pos >= int(max_chars * 0.45):
+            best_cut = max(best_cut, pos + (1 if sep != ". " else 1))
+    if best_cut > 0:
+        return window[:best_cut].rstrip() + "..."
+    return window.rstrip() + "..."
 
 _current_user_id: ContextVar[str] = ContextVar("current_user_id", default="")
 _tool_call_counts: ContextVar[dict] = ContextVar("tool_call_counts", default={})
@@ -224,10 +240,15 @@ async def search(query: str, search_depth: str = "advanced", max_results: int = 
     recent.append(query)
     _recent_search_queries.set(recent)
 
+    acfg = get_agent_config()
+    eff_max_results = min(max(int(max_results), 1), 5)
+    chunk_max = int(getattr(acfg, "search_chunk_max_chars", 600))
+    total_max = int(getattr(acfg, "search_total_max_chars", 2800))
+
     start_time = time.perf_counter()
     try:
         _, fragments = await search_and_filter_pipeline(
-            query=query, search_depth=search_depth, max_results=max_results,
+            query=query, search_depth=search_depth, max_results=eff_max_results,
         )
         duration = time.perf_counter() - start_time
         record_search(provider="tavily", status="success", duration=duration)
@@ -241,21 +262,30 @@ async def search(query: str, search_depth: str = "advanced", max_results: int = 
     else:
         summary_parts = []
         sources = []
+        used_chars = 0
         for i, (url, content, score) in enumerate(fragments, 1):
+            remaining = total_max - used_chars
+            if summary_parts and remaining < 150:
+                break
+            per_chunk_limit = min(chunk_max, max(remaining, 150)) if not summary_parts else min(chunk_max, remaining)
+            trimmed = _trim_chunk_text(content, per_chunk_limit)
+            if not trimmed:
+                continue
+            used_chars += len(trimmed)
             ev = record_evidence(
                 source_url=url,
-                quote=content,
+                quote=trimmed,
                 title=url,
                 tool_name="search",
             )
             summary_parts.append(
-                f"<chunk id='{ev.id}' index='{i}' source='{url}' period='{ev.period}'>\n{content}\n</chunk>"
+                f"<chunk id='{ev.id}' index='{i}' source='{url}' period='{ev.period}'>\n{trimmed}\n</chunk>"
             )
             sources.append({
                 "evidence_id": ev.id,
                 "url": url,
                 "title": "",
-                "snippet": content[:200],
+                "snippet": trimmed[:200],
                 "period": ev.period,
             })
 

@@ -18,12 +18,184 @@ import json
 import math
 import os
 import re
+import struct
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from sqlalchemy import (
+    Column,
+    Float,
+    Index,
+    Integer,
+    LargeBinary,
+    MetaData,
+    String,
+    Table,
+    Text,
+    and_,
+    func,
+    or_,
+    select,
+    text,
+    update,
+)
 
 from config import PROJECT_ROOT
+from utils.db import (
+    ensure_schema,
+    get_db_engine,
+    is_postgres_engine,
+    resolve_rag_backend,
+    run_with_sqlite_retry,
+)
+
+_KB_METADATA = MetaData()
+_KB_SQL_TABLE = Table(
+    "kb_documents",
+    _KB_METADATA,
+    Column("id", String(64), primary_key=True),
+    Column("collection_name", String(128), primary_key=True),
+    Column("doc_id", String(64), nullable=False, default="", index=True),
+    Column("access_level", String(32), nullable=False, default="public", index=True),
+    Column("owner_id", String(128), nullable=False, default="", index=True),
+    Column("doc_timestamp", Float, nullable=True, index=True),
+    Column("embedding_dim", Integer, nullable=False),
+    Column("embedding_blob", LargeBinary, nullable=False),
+    Column("text", Text, nullable=False),
+    Column("metadata_json", Text, nullable=False),
+    Index("ix_kb_col_access", "collection_name", "access_level"),
+)
+
+
+def _pack_vector(vec: list[float]) -> bytes:
+    """将 float 列表紧凑打包为小端 float32 BLOB（1024 维仅 4 KiB）。"""
+    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+
+
+def _unpack_vector(blob: bytes) -> list[float]:
+    if not blob:
+        return []
+    n = len(blob) // 4
+    return list(struct.unpack(f"<{n}f", blob))
+
+
+def _parse_iso_timestamp(ts: Any) -> Optional[float]:
+    if not ts or not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _format_pgvector_literal(vec: list[float]) -> str:
+    return "[" + ",".join(f"{float(x):.8g}" for x in vec) + "]"
+
+
+def build_pgvector_ddl_statements(dim: int = 1024) -> list[str]:
+    """生成 PostgreSQL pgvector 扩展、表结构、Payload 索引与 HNSW 向量索引 DDL。"""
+    safe_dim = max(1, int(dim))
+    return [
+        "CREATE EXTENSION IF NOT EXISTS vector",
+        f"""
+        CREATE TABLE IF NOT EXISTS kb_pgvector_documents (
+            id VARCHAR(64) NOT NULL,
+            collection_name VARCHAR(128) NOT NULL,
+            doc_id VARCHAR(64) NOT NULL DEFAULT '',
+            access_level VARCHAR(32) NOT NULL DEFAULT 'public',
+            owner_id VARCHAR(128) NOT NULL DEFAULT '',
+            doc_timestamp DOUBLE PRECISION,
+            embedding vector({safe_dim}) NOT NULL,
+            text TEXT NOT NULL,
+            metadata_json JSONB NOT NULL,
+            PRIMARY KEY (id, collection_name)
+        )
+        """.strip(),
+        "CREATE INDEX IF NOT EXISTS ix_kb_pgv_col_doc ON kb_pgvector_documents (collection_name, doc_id)",
+        "CREATE INDEX IF NOT EXISTS ix_kb_pgv_col_access ON kb_pgvector_documents (collection_name, access_level)",
+        "CREATE INDEX IF NOT EXISTS ix_kb_pgv_meta_gin ON kb_pgvector_documents USING gin (metadata_json)",
+        "CREATE INDEX IF NOT EXISTS ix_kb_pgv_hnsw ON kb_pgvector_documents USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)",
+    ]
+
+
+def build_pgvector_search_sql(
+    collection_name: str,
+    query_vec: list[float],
+    candidate_k: int,
+    max_age_days: Optional[int] = None,
+    user_id: Optional[str] = None,
+    now_ts: Optional[float] = None,
+) -> tuple[str, dict[str, Any]]:
+    """
+    生成带 SQL Payload Pre-filtering（时间窗口 + ACL 下推）的 pgvector HNSW 余弦检索 SQL。
+    """
+    clauses = ["collection_name = :collection_name"]
+    params: dict[str, Any] = {
+        "collection_name": collection_name,
+        "qvec": _format_pgvector_literal(query_vec),
+        "candidate_k": max(1, int(candidate_k)),
+    }
+
+    if max_age_days is not None:
+        ref_now = time.time() if now_ts is None else now_ts
+        params["min_ts"] = ref_now - float(max_age_days) * 86400.0
+        clauses.append("(doc_timestamp IS NULL OR doc_timestamp >= :min_ts)")
+
+    if not user_id:
+        clauses.append("access_level NOT IN ('restricted', 'confidential', 'private')")
+        clauses.append(
+            "(jsonb_typeof(metadata_json->'allowed_users') IS DISTINCT FROM 'array' "
+            "OR jsonb_array_length(metadata_json->'allowed_users') = 0)"
+        )
+    else:
+        params["user_id"] = user_id
+        params["user_id_json"] = json.dumps([user_id], ensure_ascii=False)
+        clauses.append(
+            "(access_level NOT IN ('restricted', 'confidential', 'private') "
+            "OR owner_id = :user_id "
+            "OR (metadata_json->'allowed_users') @> CAST(:user_id_json AS jsonb))"
+        )
+
+    where_sql = " AND ".join(clauses)
+    sql = (
+        "SELECT id, text, metadata_json, 1.0 - (embedding <=> CAST(:qvec AS vector)) AS similarity "
+        f"FROM kb_pgvector_documents WHERE {where_sql} "
+        "ORDER BY embedding <=> CAST(:qvec AS vector) LIMIT :candidate_k"
+    )
+    return sql, params
+
+
+def _compute_hybrid_score(
+    text_body: str,
+    meta: dict,
+    similarity: float,
+    query_terms: set[str],
+    now: float,
+    freshness_bias: bool,
+    max_age_days: Optional[int],
+) -> Optional[float]:
+    keyword_bonus = 0.0
+    doc_lower = text_body.lower()
+    for term in query_terms:
+        if term in doc_lower:
+            keyword_bonus += 0.05
+    keyword_bonus = min(keyword_bonus, 0.15)
+
+    freshness = 0.0
+    ts = meta.get("timestamp", "")
+    if ts:
+        try:
+            age_days = (now - datetime.fromisoformat(ts).timestamp()) / 86400.0
+            if max_age_days is not None and age_days > max_age_days:
+                return None
+            if freshness_bias:
+                freshness = 0.1 * (0.5 ** (age_days / 30.0))
+        except (ValueError, TypeError):
+            pass
+
+    return round(similarity + keyword_bonus + freshness, 4)
 
 # 惰性导入重依赖，避免未安装时影响核心路径
 _embedder = None
@@ -136,17 +308,29 @@ class KnowledgeBase:
         persist_dir: Optional[Path] = None,
         collection_name: str = "knowledge",
         in_memory: bool = False,
+        backend: Optional[str] = None,
+        dsn: Optional[str] = None,
     ):
         self.in_memory = in_memory
         self.collection_name = collection_name
         self.persist_dir = str(persist_dir or PROJECT_ROOT / "data" / "kb")
         self._store_path = Path(self.persist_dir) / f"{collection_name}.json"
 
-        self._backend = os.environ.get("RAG_BACKEND", "json").lower()
+        self._backend, self._dsn = resolve_rag_backend(
+            explicit_backend=backend,
+            explicit_dsn=dsn,
+            explicit_persist_dir=persist_dir,
+            in_memory=in_memory,
+        )
+        self._engine = None
         self._docs: list[dict] = []  # [{id, text, embedding, metadata}]
 
         if self._backend == "chroma":
             self._init_chroma()
+        elif self._backend == "sql":
+            self._init_sql()
+        elif self._backend == "pgvector":
+            self._init_pgvector()
         else:
             self._init_json()
 
@@ -155,6 +339,23 @@ class KnowledgeBase:
         if not self.in_memory:
             self._store_path.parent.mkdir(parents=True, exist_ok=True)
         self._docs = self._load() if not self.in_memory else []
+
+    def _init_sql(self):
+        assert self._dsn
+        self._engine = get_db_engine(self._dsn)
+        ensure_schema(self._engine, "kb_documents", metadata=_KB_METADATA)
+
+    def _init_pgvector(self):
+        assert self._dsn
+        self._engine = get_db_engine(self._dsn)
+        if not is_postgres_engine(self._engine):
+            raise ValueError("pgvector 后端必须连接 PostgreSQL 数据库")
+        _, emb_dim = _active_embedding_meta()
+        ensure_schema(
+            self._engine,
+            f"kb_pgvector_documents:{emb_dim}",
+            extra_ddl=build_pgvector_ddl_statements(dim=emb_dim),
+        )
 
     def _init_chroma(self):
         import chromadb
@@ -309,6 +510,75 @@ class KnowledgeBase:
                 embeddings=[e["embedding"] for e in entries],
                 metadatas=[e["metadata"] for e in entries],
             )
+        elif self._backend == "sql":
+            assert self._engine is not None
+
+            def _insert_sql() -> None:
+                assert self._engine is not None
+                ids = [e["id"] for e in entries]
+                with self._engine.begin() as conn:
+                    existing_ids = set(
+                        conn.execute(
+                            select(_KB_SQL_TABLE.c.id).where(
+                                and_(
+                                    _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                                    _KB_SQL_TABLE.c.id.in_(ids),
+                                )
+                            )
+                        ).scalars().all()
+                    )
+                    rows = []
+                    for e in entries:
+                        if e["id"] in existing_ids:
+                            continue
+                        existing_ids.add(e["id"])
+                        meta = e["metadata"]
+                        rows.append(
+                            {
+                                "id": e["id"],
+                                "collection_name": self.collection_name,
+                                "doc_id": str(meta.get("doc_id") or ""),
+                                "access_level": str(meta.get("access_level") or "public").lower(),
+                                "owner_id": str(meta.get("owner_id") or ""),
+                                "doc_timestamp": _parse_iso_timestamp(meta.get("timestamp")),
+                                "embedding_dim": len(e["embedding"]),
+                                "embedding_blob": _pack_vector(e["embedding"]),
+                                "text": e["text"],
+                                "metadata_json": json.dumps(meta, ensure_ascii=False),
+                            }
+                        )
+                    if rows:
+                        conn.execute(_KB_SQL_TABLE.insert(), rows)
+
+            run_with_sqlite_retry(_insert_sql)
+        elif self._backend == "pgvector":
+            assert self._engine is not None
+            with self._engine.begin() as conn:
+                for e in entries:
+                    meta = e["metadata"]
+                    conn.execute(
+                        text(
+                            """
+                            INSERT INTO kb_pgvector_documents
+                            (id, collection_name, doc_id, access_level, owner_id, doc_timestamp, embedding, text, metadata_json)
+                            VALUES
+                            (:id, :collection_name, :doc_id, :access_level, :owner_id, :doc_timestamp,
+                             CAST(:embedding AS vector), :text, CAST(:metadata_json AS jsonb))
+                            ON CONFLICT (id, collection_name) DO NOTHING
+                            """
+                        ),
+                        {
+                            "id": e["id"],
+                            "collection_name": self.collection_name,
+                            "doc_id": str(meta.get("doc_id") or ""),
+                            "access_level": str(meta.get("access_level") or "public").lower(),
+                            "owner_id": str(meta.get("owner_id") or ""),
+                            "doc_timestamp": _parse_iso_timestamp(meta.get("timestamp")),
+                            "embedding": _format_pgvector_literal(e["embedding"]),
+                            "text": e["text"],
+                            "metadata_json": json.dumps(meta, ensure_ascii=False),
+                        },
+                    )
         else:
             existing_ids = {d["id"] for d in self._docs}
             new_entries = [e for e in entries if e["id"] not in existing_ids]
@@ -348,8 +618,77 @@ class KnowledgeBase:
         return True
 
     def reindex_embeddings(self) -> int:
-        """用当前生效的向量化模型（如 BGE-M3 1024 维）重建 JSON 知识库中全部文档的向量。"""
-        if self._backend == "chroma" or not self._docs:
+        """用当前生效的向量化模型（如 BGE-M3 1024 维）重建知识库中全部文档的向量。"""
+        if self._backend == "chroma":
+            return 0
+
+        if self._backend == "sql":
+            assert self._engine is not None
+
+            def _reindex_sql() -> int:
+                assert self._engine is not None
+                with self._engine.begin() as conn:
+                    rows = conn.execute(
+                        select(_KB_SQL_TABLE.c.id, _KB_SQL_TABLE.c.text, _KB_SQL_TABLE.c.metadata_json).where(
+                            _KB_SQL_TABLE.c.collection_name == self.collection_name
+                        )
+                    ).all()
+                    if not rows:
+                        return 0
+                    emb_model_name, _ = _active_embedding_meta()
+                    vectors = _embed_texts([r[1] for r in rows])
+                    for (uid, _txt, meta_raw), vec in zip(rows, vectors):
+                        meta = json.loads(meta_raw) if meta_raw else {}
+                        meta["embedding_model"] = emb_model_name
+                        meta["embedding_dim"] = len(vec)
+                        conn.execute(
+                            update(_KB_SQL_TABLE)
+                            .where(
+                                and_(
+                                    _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                                    _KB_SQL_TABLE.c.id == uid,
+                                )
+                            )
+                            .values(
+                                embedding_dim=len(vec),
+                                embedding_blob=_pack_vector(vec),
+                                metadata_json=json.dumps(meta, ensure_ascii=False),
+                            )
+                        )
+                    return len(rows)
+
+            return run_with_sqlite_retry(_reindex_sql)
+
+        if self._backend == "pgvector":
+            assert self._engine is not None
+            with self._engine.begin() as conn:
+                rows = conn.execute(
+                    text("SELECT id, text, metadata_json FROM kb_pgvector_documents WHERE collection_name = :c"),
+                    {"c": self.collection_name},
+                ).all()
+                if not rows:
+                    return 0
+                emb_model_name, _ = _active_embedding_meta()
+                vectors = _embed_texts([r[1] for r in rows])
+                for (uid, _txt, meta_raw), vec in zip(rows, vectors):
+                    meta = meta_raw if isinstance(meta_raw, dict) else (json.loads(meta_raw) if meta_raw else {})
+                    meta["embedding_model"] = emb_model_name
+                    meta["embedding_dim"] = len(vec)
+                    conn.execute(
+                        text(
+                            "UPDATE kb_pgvector_documents SET embedding = CAST(:v AS vector), "
+                            "metadata_json = CAST(:m AS jsonb) WHERE collection_name = :c AND id = :id"
+                        ),
+                        {
+                            "v": _format_pgvector_literal(vec),
+                            "m": json.dumps(meta, ensure_ascii=False),
+                            "c": self.collection_name,
+                            "id": uid,
+                        },
+                    )
+                return len(rows)
+
+        if not self._docs:
             return 0
         emb_model_name, _ = _active_embedding_meta()
         vectors = _embed_texts([d["text"] for d in self._docs])
@@ -382,6 +721,16 @@ class KnowledgeBase:
                 query, top_k, freshness_bias, max_age_days,
                 user_id=user_id, user_roles=user_roles,
             )
+        if self._backend == "sql":
+            return self._search_sql(
+                query, top_k, freshness_bias, max_age_days,
+                user_id=user_id, user_roles=user_roles,
+            )
+        if self._backend == "pgvector":
+            return self._search_pgvector(
+                query, top_k, freshness_bias, max_age_days,
+                user_id=user_id, user_roles=user_roles,
+            )
 
         if not self._docs:
             return []
@@ -400,33 +749,121 @@ class KnowledgeBase:
             if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
                 continue
             similarity = _cosine(query_embedding, d.get("embedding", []))
-
-            # 关键词精确匹配加分（3.2.3）
-            keyword_bonus = 0.0
-            doc_lower = d["text"].lower()
-            for term in query_terms:
-                if term in doc_lower:
-                    keyword_bonus += 0.05
-            keyword_bonus = min(keyword_bonus, 0.15)
-
-            # 时效治理（3.3.3）
-            freshness = 0.0
-            ts = meta.get("timestamp", "")
-            if ts:
-                try:
-                    age_days = (now - datetime.fromisoformat(ts).timestamp()) / 86400.0
-                    if max_age_days is not None and age_days > max_age_days:
-                        continue
-                    if freshness_bias:
-                        freshness = 0.1 * (0.5 ** (age_days / 30.0))
-                except (ValueError, TypeError):
-                    pass
-
+            total = _compute_hybrid_score(
+                d["text"], meta, similarity, query_terms, now, freshness_bias, max_age_days
+            )
+            if total is None:
+                continue
             scored.append({
                 "text": d["text"],
-                "score": round(similarity + keyword_bonus + freshness, 4),
+                "score": total,
                 "metadata": meta,
             })
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return scored[:top_k]
+
+    def _search_sql(
+        self,
+        query: str,
+        top_k: int,
+        freshness_bias: bool,
+        max_age_days: Optional[int],
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
+    ) -> list[dict]:
+        assert self._engine is not None
+        query_embedding = _embed_texts([query])[0]
+        target_dim = len(query_embedding)
+        now = time.time()
+
+        def _fetch_rows() -> list[tuple[str, bytes, str]]:
+            assert self._engine is not None
+            clauses = [_KB_SQL_TABLE.c.collection_name == self.collection_name]
+            if max_age_days is not None:
+                cutoff = now - float(max_age_days) * 86400.0
+                clauses.append(or_(_KB_SQL_TABLE.c.doc_timestamp.is_(None), _KB_SQL_TABLE.c.doc_timestamp >= cutoff))
+            if not user_id:
+                clauses.append(_KB_SQL_TABLE.c.access_level.notin_(("restricted", "confidential", "private")))
+
+            with self._engine.connect() as conn:
+                mismatch = conn.execute(
+                    select(_KB_SQL_TABLE.c.id)
+                    .where(
+                        and_(
+                            _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                            _KB_SQL_TABLE.c.embedding_dim != target_dim,
+                        )
+                    )
+                    .limit(1)
+                ).first()
+                if mismatch is not None:
+                    self.reindex_embeddings()
+                return conn.execute(
+                    select(
+                        _KB_SQL_TABLE.c.text,
+                        _KB_SQL_TABLE.c.embedding_blob,
+                        _KB_SQL_TABLE.c.metadata_json,
+                    ).where(and_(*clauses))
+                ).all()
+
+        rows = run_with_sqlite_retry(_fetch_rows)
+        if not rows:
+            return []
+
+        query_terms = {t for t in query.lower().split() if len(t) >= 2}
+        scored: list[dict] = []
+        for text_body, blob, meta_raw in rows:
+            meta = json.loads(meta_raw) if meta_raw else {}
+            if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
+                continue
+            vec = _unpack_vector(blob)
+            similarity = _cosine(query_embedding, vec)
+            total = _compute_hybrid_score(
+                text_body, meta, similarity, query_terms, now, freshness_bias, max_age_days
+            )
+            if total is None:
+                continue
+            scored.append({"text": text_body, "score": total, "metadata": meta})
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return scored[:top_k]
+
+    def _search_pgvector(
+        self,
+        query: str,
+        top_k: int,
+        freshness_bias: bool,
+        max_age_days: Optional[int],
+        user_id: Optional[str] = None,
+        user_roles: Optional[list[str]] = None,
+    ) -> list[dict]:
+        assert self._engine is not None
+        query_embedding = _embed_texts([query])[0]
+        now = time.time()
+        sql, params = build_pgvector_search_sql(
+            collection_name=self.collection_name,
+            query_vec=query_embedding,
+            candidate_k=max(top_k * 3, 15),
+            max_age_days=max_age_days,
+            user_id=user_id,
+            now_ts=now,
+        )
+        with self._engine.connect() as conn:
+            rows = conn.execute(text(sql), params).all()
+
+        query_terms = {t for t in query.lower().split() if len(t) >= 2}
+        scored: list[dict] = []
+        for _uid, text_body, meta_raw, similarity in rows:
+            meta = meta_raw if isinstance(meta_raw, dict) else (json.loads(meta_raw) if meta_raw else {})
+            if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
+                continue
+            total = _compute_hybrid_score(
+                text_body, meta, float(similarity), query_terms, now, freshness_bias, max_age_days
+            )
+            if total is None:
+                continue
+            scored.append({"text": text_body, "score": total, "metadata": meta})
 
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:top_k]
@@ -460,30 +897,54 @@ class KnowledgeBase:
             if not self._is_authorized(meta, user_id=user_id, user_roles=user_roles):
                 continue
             similarity = 1.0 - float(dists[i])
-            keyword_bonus = 0.0
-            doc_lower = doc.lower()
-            for term in query_terms:
-                if term in doc_lower:
-                    keyword_bonus += 0.05
-            keyword_bonus = min(keyword_bonus, 0.15)
-            freshness = 0.0
-            ts = meta.get("timestamp", "")
-            if ts:
-                try:
-                    age_days = (now - datetime.fromisoformat(ts).timestamp()) / 86400.0
-                    if max_age_days is not None and age_days > max_age_days:
-                        continue
-                    if freshness_bias:
-                        freshness = 0.1 * (0.5 ** (age_days / 30.0))
-                except (ValueError, TypeError):
-                    pass
-            scored.append({"text": doc, "score": round(similarity + keyword_bonus + freshness, 4), "metadata": meta})
+            total = _compute_hybrid_score(
+                doc, meta, similarity, query_terms, now, freshness_bias, max_age_days
+            )
+            if total is None:
+                continue
+            scored.append({"text": doc, "score": total, "metadata": meta})
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:top_k]
 
     # ── 结构化索引辅助 ──
     def units_of_doc(self, doc_id: str) -> list[dict]:
         """返回同一文档（doc_id）的所有分块单元，供 StructuredIndex 回填实体 id。"""
+        if self._backend == "sql":
+            assert self._engine is not None
+
+            def _q() -> list[dict]:
+                assert self._engine is not None
+                with self._engine.connect() as conn:
+                    rows = conn.execute(
+                        select(_KB_SQL_TABLE.c.id, _KB_SQL_TABLE.c.text, _KB_SQL_TABLE.c.metadata_json).where(
+                            and_(
+                                _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                                _KB_SQL_TABLE.c.doc_id == doc_id,
+                            )
+                        )
+                    ).all()
+                return [
+                    {"id": uid, "text": txt, "metadata": json.loads(m) if m else {}}
+                    for uid, txt, m in rows
+                ]
+
+            return run_with_sqlite_retry(_q)
+
+        if self._backend == "pgvector":
+            assert self._engine is not None
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT id, text, metadata_json FROM kb_pgvector_documents "
+                        "WHERE collection_name = :c AND doc_id = :d"
+                    ),
+                    {"c": self.collection_name, "d": doc_id},
+                ).all()
+            return [
+                {"id": uid, "text": txt, "metadata": m if isinstance(m, dict) else (json.loads(m) if m else {})}
+                for uid, txt, m in rows
+            ]
+
         return [d for d in self._docs if (d.get("metadata") or {}).get("doc_id") == doc_id]
 
     def link_entities(self, unit_id: str, entity_ids: list[str]) -> bool:
@@ -495,6 +956,62 @@ class KnowledgeBase:
         """
         if self._backend == "chroma":
             return False  # Chroma 后端不支持原地回填（元数据不可变）
+
+        if self._backend == "sql":
+            assert self._engine is not None
+
+            def _upd() -> bool:
+                assert self._engine is not None
+                with self._engine.begin() as conn:
+                    row = conn.execute(
+                        select(_KB_SQL_TABLE.c.metadata_json).where(
+                            and_(
+                                _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                                _KB_SQL_TABLE.c.id == unit_id,
+                            )
+                        )
+                    ).first()
+                    if row is None:
+                        return False
+                    meta = json.loads(row[0]) if row[0] else {}
+                    meta["entity_ids"] = list(dict.fromkeys(meta.get("entity_ids", []) + list(entity_ids)))
+                    conn.execute(
+                        update(_KB_SQL_TABLE)
+                        .where(
+                            and_(
+                                _KB_SQL_TABLE.c.collection_name == self.collection_name,
+                                _KB_SQL_TABLE.c.id == unit_id,
+                            )
+                        )
+                        .values(metadata_json=json.dumps(meta, ensure_ascii=False))
+                    )
+                    return True
+
+            return run_with_sqlite_retry(_upd)
+
+        if self._backend == "pgvector":
+            assert self._engine is not None
+            with self._engine.begin() as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT metadata_json FROM kb_pgvector_documents "
+                        "WHERE collection_name = :c AND id = :id"
+                    ),
+                    {"c": self.collection_name, "id": unit_id},
+                ).first()
+                if row is None:
+                    return False
+                meta = row[0] if isinstance(row[0], dict) else (json.loads(row[0]) if row[0] else {})
+                meta["entity_ids"] = list(dict.fromkeys(meta.get("entity_ids", []) + list(entity_ids)))
+                conn.execute(
+                    text(
+                        "UPDATE kb_pgvector_documents SET metadata_json = CAST(:m AS jsonb) "
+                        "WHERE collection_name = :c AND id = :id"
+                    ),
+                    {"m": json.dumps(meta, ensure_ascii=False), "c": self.collection_name, "id": unit_id},
+                )
+                return True
+
         for d in self._docs:
             if d.get("id") == unit_id:
                 meta = d.setdefault("metadata", {})
@@ -516,6 +1033,32 @@ class KnowledgeBase:
     def count(self) -> int:
         if self._backend == "chroma":
             return self._collection.count()
+        if self._backend == "sql":
+            assert self._engine is not None
+
+            def _cnt() -> int:
+                assert self._engine is not None
+                with self._engine.connect() as conn:
+                    return int(
+                        conn.execute(
+                            select(func.count()).select_from(_KB_SQL_TABLE).where(
+                                _KB_SQL_TABLE.c.collection_name == self.collection_name
+                            )
+                        ).scalar()
+                        or 0
+                    )
+
+            return run_with_sqlite_retry(_cnt)
+        if self._backend == "pgvector":
+            assert self._engine is not None
+            with self._engine.connect() as conn:
+                return int(
+                    conn.execute(
+                        text("SELECT COUNT(*) FROM kb_pgvector_documents WHERE collection_name = :c"),
+                        {"c": self.collection_name},
+                    ).scalar()
+                    or 0
+                )
         return len(self._docs)
 
 
